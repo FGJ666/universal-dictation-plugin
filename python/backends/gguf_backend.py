@@ -17,6 +17,7 @@ JSONL protocol messages (internal, not over stdin/stdout):
 import base64
 import logging
 import os
+import struct
 import time
 import traceback
 from pathlib import Path
@@ -93,6 +94,33 @@ class GGUFBackend:
                 return str(gguf_files[0])
         return None
 
+    @staticmethod
+    def _validate_gguf(gguf_file: str) -> Optional[str]:
+        """Return an error message if the file is not a usable whisper.cpp GGUF.
+
+        A valid GGUF has a `GGUF` magic and a non-zero key/value metadata count.
+        Files with no metadata (n_kv == 0) load partially but segfault whisper.cpp
+        on transcribe, so we reject them up front with a clear message.
+        """
+        try:
+            with open(gguf_file, "rb") as f:
+                magic = f.read(4)
+                if magic != b"GGUF":
+                    return f"Not a GGUF file (bad magic {magic!r}): {gguf_file}"
+                version = struct.unpack("<I", f.read(4))[0]
+                n_tensors = struct.unpack("<Q", f.read(8))[0]
+                n_kv = struct.unpack("<Q", f.read(8))[0]
+            if n_kv == 0:
+                return (
+                    f"Invalid whisper.cpp model (no GGUF metadata, n_kv=0): {gguf_file}. "
+                    "The file is incomplete or not a real whisper.cpp model. "
+                    "Download a proper whisper.cpp GGUF (e.g. from ggerganov/whisper.cpp or Hugging Face)."
+                )
+            log.info(f"GGUF ok: version={version}, tensors={n_tensors}, kv={n_kv}")
+            return None
+        except Exception as e:
+            return f"Could not read GGUF header: {e}"
+
     def get_supported_languages(self) -> list[str]:
         """Return list of supported language codes."""
         return self.WHISPER_LANGUAGES.copy()
@@ -105,6 +133,14 @@ class GGUFBackend:
                 "type": "load-error",
                 "message": f"No .gguf file found at {model_path}",
             }
+
+        # Reject malformed GGUF up front (a bad file segfaults whisper.cpp on
+        # transcribe, which would otherwise kill the worker as "Engine not running").
+        validation_error = self._validate_gguf(gguf_file)
+        if validation_error:
+            log.error(validation_error)
+            self.model = None
+            return {"type": "load-error", "message": validation_error}
 
         # If same model already loaded, reuse it
         if self.model is not None and self.model_path == gguf_file:
@@ -281,7 +317,8 @@ class WhisperCppStream:
 
     def __init__(self, model, language: str = "auto"):
         self.model = model
-        self.language = None if language == "auto" else language
+        # whisper.cpp expects a string; empty string means auto-detect.
+        self.language = "" if language == "auto" else language
         self.buffer = np.array([], dtype=np.float32)
         self.chunk_size = 16000  # 1 second at 16kHz
         self.last_text = ""
