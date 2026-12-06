@@ -332,6 +332,29 @@ export function activate(ctx: PluginBackendContext): () => void {
       assertActive();
       return restartEngine().then(() => status());
     }),
+    ctx.handle("download-model", async (input: unknown) => {
+      assertActive();
+      const { size } = input as { size: string };
+      if (!size || !["tiny", "small", "medium", "large"].includes(size)) {
+        throw new Error("Invalid model size");
+      }
+      // GitHub release URL for whisper.cpp ggml models
+      const url = `https://github.com/ggml-org/whisper.cpp/releases/download/v1.8.5/ggml-${size}.bin`;
+      const targetDir = path.join(ctx.dataDirectory, "models");
+      fs.mkdirSync(targetDir, { recursive: true });
+      const filePath = path.join(targetDir, `ggml-${size}.gguf`);
+      const response = await fetch(url);
+      if (!response.ok) {
+        throw new Error(`Failed to download model (HTTP ${response.status})`);
+      }
+      const arrayBuffer = await response.arrayBuffer();
+      fs.writeFileSync(filePath, Buffer.from(arrayBuffer));
+      // Update settings to point to downloaded model
+      settings = { ...settings, modelPath: filePath };
+      await save(settings);
+      changed();
+      return status();
+    }),
     ctx.handle("session-start", (input: unknown) => {
       assertActive();
       if (!isRecord(input)) throw new Error("Invalid request.");

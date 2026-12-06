@@ -60,9 +60,9 @@ export function mountInstallation(
   let rendered = "";
   let wasReady: boolean | undefined;
 
-  const act = async (operation: string) => {
+  const act = async (operation: string, payload?: unknown) => {
     try {
-      store.publish(await ctx.call<Status>(operation));
+      store.publish(await ctx.call<Status>(operation, payload));
     } catch (error) {
       await store.refresh().catch(() => undefined);
       throw error;
@@ -124,6 +124,7 @@ export function mountInstallation(
       const actions = node("div", "gigaam-actions");
       card.append(actions);
       button(actions, "Retry", () => act("warm"), "default");
+      button(actions, "Download model", () => act("download-model", { size: status.settings.modelSize }), "outline");
     } else {
       const engine = status.engine;
       const line =
@@ -146,6 +147,7 @@ export function mountInstallation(
       const actions = node("div", "gigaam-actions");
       card.append(actions);
       button(actions, "Restart engine", () => act("restart-engine"), "outline");
+      button(actions, "Download model", () => act("download-model", { size: status.settings.modelSize }), "outline");
     }
     if (wasReady === false && ready) options.onReady?.();
     wasReady = ready;
@@ -261,6 +263,20 @@ function settingsRows(status: Status, change: (patch: SettingsPatch) => Promise<
       step: 1,
       description: `The loaded model uses ${PRECISION_MEMORY[settings.precision]} of memory. It is released after this long without dictating and loads again on the next use. 0 keeps it loaded.`,
       onChange: (unloadAfterMinutes: number) => change({ unloadAfterMinutes }),
+    },
+    {
+      key: "modelSize",
+      type: "dropdown",
+      label: "Whisper model size",
+      value: settings.modelSize,
+      description: "Select the Whisper model size to download when you press “Download model”.",
+      options: [
+        { value: "tiny", label: "Tiny (~150 MB)" },
+        { value: "small", label: "Small (~500 MB)" },
+        { value: "medium", label: "Medium (~1.5 GB)" },
+        { value: "large", label: "Large (~3 GB)" },
+      ],
+      onChange: (modelSize: string) => change({ modelSize }),
     },
     {
       key: "modelPath",
