@@ -122,20 +122,20 @@ class GGUFBackend:
             return {"type": "loaded", "load_ms": load_ms, "model_type": "whisper"}
 
         try:
-            from whisper_cpp import Whisper
+            from pywhispercpp.model import Model
 
             log.info(f"Loading GGUF model from {gguf_file}")
-            # whisper.cpp model loading
-            self.model = Whisper(gguf_file)
+            # pywhispercpp accepts a direct path to a ggml/gguf model file
+            self.model = Model(model=gguf_file)
             load_ms = int((time.perf_counter() - self._load_start_time) * 1000)
             log.info(f"Model loaded in {load_ms}ms")
             return {"type": "loaded", "load_ms": load_ms, "model_type": "whisper"}
         except ImportError:
-            log.error("whisper_cpp not installed")
+            log.error("pywhispercpp not installed")
             self.model = None
             return {
                 "type": "load-error",
-                "message": "whisper_cpp not installed. Install via: pip install pywhispercpp (or build whisper.cpp Python bindings)",
+                "message": "pywhispercpp not installed. Install via: uv tool install pywhispercpp (or pip install pywhispercpp)",
             }
         except Exception as e:
             log.error(f"Failed to load model: {e}\n{traceback.format_exc()}")
