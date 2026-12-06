@@ -130,8 +130,15 @@ class MLXBackend:
 
     def load(self, model_path: str, future_context_ms: int = 320, precision: str = "float16") -> dict:
         """Load model from local path."""
+        # Detect model type first to use correct validation
+        self.model_type = self.detect_model_type(model_path)
+        log.info(f"Detected model type: {self.model_type}")
+
         # Validate future_context_ms based on model type
-        valid_contexts = self.GIGAAM_VALID_FUTURE_CONTEXT_MS
+        if self.model_type == "whisper":
+            valid_contexts = self.WHISPER_VALID_FUTURE_CONTEXT_MS
+        else:
+            valid_contexts = self.GIGAAM_VALID_FUTURE_CONTEXT_MS
         if future_context_ms not in valid_contexts:
             return {
                 "type": "load-error",
@@ -158,10 +165,6 @@ class MLXBackend:
         self.model_path = model_path
         self.future_context_ms = future_context_ms
         self.precision = precision
-
-        # Detect model type
-        self.model_type = self.detect_model_type(model_path)
-        log.info(f"Detected model type: {self.model_type}")
 
         if TEST_MODE:
             # Simulate model loading
@@ -354,53 +357,70 @@ class MLXBackend:
 
 
 class WhisperStream:
-    """Stream wrapper for mlx-whisper to simulate streaming interface."""
+    """Stream wrapper for mlx-whisper to simulate streaming interface.
+
+    Accumulates all audio from session start and transcribes incrementally
+    using initial_prompt for context. Only returns new (delta) text on each call.
+    """
+
+    # Transcribe every N seconds of NEW audio to balance latency vs accuracy
+    TRANSCRIBE_INTERVAL_SECONDS = 5.0
+    SAMPLE_RATE = 16000
 
     def __init__(self, model, language: str = "auto", model_path: str = ""):
         self.model = model
         self.language = language if language != "auto" else None
         self.model_path = model_path
-        self.buffer = np.array([], dtype=np.float32)
-        self.chunk_size = 16000  # 1 second at 16kHz
+        self.buffer = np.array([], dtype=np.float32)  # All accumulated audio
+        self.full_transcript = ""  # Complete transcription so far
+        self.last_transcribe_samples = 0  # Samples at last transcription
 
     def transcribe_partial(self, audio: np.ndarray) -> str:
-        """Accumulate audio and transcribe when enough accumulated."""
+        """Accumulate audio and transcribe when enough NEW audio accumulated."""
         self.buffer = np.concatenate([self.buffer, audio])
+        new_samples = len(audio)
 
-        if len(self.buffer) >= self.chunk_size:
-            # Process chunk
-            chunk = self.buffer[:self.chunk_size]
-            self.buffer = self.buffer[self.chunk_size:]
+        # Check if enough new audio has accumulated since last transcription
+        samples_since_last = len(self.buffer) - self.last_transcribe_samples
+        min_samples = int(self.TRANSCRIBE_INTERVAL_SECONDS * self.SAMPLE_RATE)
 
-            try:
-                import mlx_whisper
-                kwargs: dict = {"fp16": True}
-                if self.language is not None:
-                    kwargs["language"] = self.language
-                result = mlx_whisper.transcribe(chunk, path_or_hf_repo=self.model_path, **kwargs)
-                text = result.get("text", "") if isinstance(result, dict) else ""
-                return str(text).strip()
-            except Exception as e:
-                log.error(f"Whisper transcribe error: {e}")
-                return ""
+        if samples_since_last >= min_samples:
+            return self._transcribe_buffer()
 
         return ""
 
     def flush(self) -> str:
-        """Transcribe remaining buffer."""
-        if len(self.buffer) > 0:
-            try:
-                import mlx_whisper
-                kwargs: dict = {"fp16": True}
-                if self.language is not None:
-                    kwargs["language"] = self.language
-                result = mlx_whisper.transcribe(self.buffer, path_or_hf_repo=self.model_path, **kwargs)
-                text = result.get("text", "") if isinstance(result, dict) else ""
-                return str(text).strip()
-            except Exception as e:
-                log.error(f"Whisper flush error: {e}")
-                return ""
+        """Transcribe any remaining buffer and return final delta."""
+        if len(self.buffer) > self.last_transcribe_samples:
+            return self._transcribe_buffer()
         return ""
+
+    def _transcribe_buffer(self) -> str:
+        """Transcribe the full accumulated buffer with context from previous transcript."""
+        try:
+            import mlx_whisper
+            kwargs: dict = {"fp16": True}
+            if self.language is not None:
+                kwargs["language"] = self.language
+            # Provide previous transcript as prompt for consistent continuation
+            if self.full_transcript:
+                kwargs["initial_prompt"] = self.full_transcript
+            result = mlx_whisper.transcribe(self.buffer, path_or_hf_repo=self.model_path, **kwargs)
+            text = result.get("text", "") if isinstance(result, dict) else ""
+            text = str(text).strip()
+
+            # Return only the new (delta) text
+            if text.startswith(self.full_transcript):
+                delta = text[len(self.full_transcript):].strip()
+            else:
+                # Fallback: if not a clean continuation, return all new text
+                delta = text
+            self.full_transcript = text
+            self.last_transcribe_samples = len(self.buffer)
+            return delta
+        except Exception as e:
+            log.error(f"Whisper transcribe error: {e}")
+            return ""
 
 
 if __name__ == "__main__":

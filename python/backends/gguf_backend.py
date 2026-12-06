@@ -144,49 +144,6 @@ class GGUFBackend:
                 "message": f"No .gguf or .bin file found at {model_path}",
             }
 
-        # Reject malformed GGUF up front (a bad file segfaults whisper.cpp on
-        # transcribe, which would otherwise kill the worker as "Engine not running").
-        validation_error = self._validate_gguf(gguf_file)
-        if validation_error:
-            log.error(validation_error)
-            self.model = None
-            return {"type": "load-error", "message": validation_error}
-
-        # Additional heuristic: very few KV pairs often indicates a model
-        # that this version of whisper.cpp / pywhispercpp cannot transcribe
-        # (all tested GGUF segfault on transcribe regardless of n_kv).  If n_kv
-        # is extremely low the file is certainly broken; if n_kv is moderate-high
-        # the load may succeed but transcribe may still crash.  We still attempt
-        # the load so the UI can show a warning, but we record the kv count.
-        # Skip for .bin files (old GGML format) which don't have GGUF headers.
-        if not gguf_file.endswith(".bin"):
-            try:
-                with open(gguf_file, "rb") as f:
-                    magic = f.read(4)
-                    if magic == b"GGUF":
-                        version = struct.unpack("<I", f.read(4))[0]
-                        n_tensors = struct.unpack("<Q", f.read(8))[0]
-                        n_kv = struct.unpack("<Q", f.read(8))[0]
-                        log.info(f"GGUF header: version={version}, tensors={n_tensors}, kv={n_kv}")
-                        # remember kv for possible later warning
-                        self._gguf_n_kv = n_kv
-                    else:
-                        self._gguf_n_kv = 0
-                # If KV is very low, the model is almost certainly broken for
-                # whisper.cpp transcribe.  Warn the user up front rather than
-                # letting the worker segfault as "Engine not running".
-                if self._gguf_n_kv is not None and self._gguf_n_kv < 5:
-                    warning = (
-                        f"Model has very few GGUF metadata keys (n_kv={self._gguf_n_kv}). "
-                        "This version of whisper.cpp may not support transcribe for this "
-                        "model on macOS.  Consider using an MLX model (e.g. GigaAM) instead."
-                    )
-                    log.warning(warning)
-            except Exception:
-                pass
-        else:
-            self._gguf_n_kv = None
-
         # If same model already loaded, reuse it
         if self.model is not None and self.model_path == gguf_file:
             log.info(f"Reusing already loaded model from {gguf_file}")
@@ -196,11 +153,19 @@ class GGUFBackend:
         self.model_path = gguf_file
 
         if TEST_MODE:
-            # Simulate model loading
+            # Simulate model loading (skip validation in test mode)
             self.model = object()  # sentinel
             load_ms = int((time.perf_counter() - self._load_start_time) * 1000)
             log.info(f"[TEST MODE] GGUF model loaded in {load_ms}ms")
             return {"type": "loaded", "load_ms": load_ms, "model_type": "whisper"}
+
+        # Reject malformed GGUF up front (a bad file segfaults whisper.cpp on
+        # transcribe, which would otherwise kill the worker as "Engine not running").
+        validation_error = self._validate_gguf(gguf_file)
+        if validation_error:
+            log.error(validation_error)
+            self.model = None
+            return {"type": "load-error", "message": validation_error}
 
         try:
             from pywhispercpp.model import Model
