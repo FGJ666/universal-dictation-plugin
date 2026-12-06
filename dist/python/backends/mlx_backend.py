@@ -171,6 +171,23 @@ class MLXBackend:
             log.info(f"[TEST MODE] {self.model_type} model loaded in {load_ms}ms")
             return {"type": "loaded", "load_ms": load_ms, "model_type": self.model_type}
 
+        # If MLX Whisper model uses model.safetensors but mlx_whisper expects weights.safetensors,
+        # copy the file to the expected name (non-destructive if already exists).
+        if self.model_type == "whisper":
+            model_dir = Path(model_path)
+            target = model_dir / "weights.safetensors"
+            if not target.exists():
+                candidates = list(model_dir.glob("*.safetensors"))
+                if candidates:
+                    # Use the first one (typically model.safetensors)
+                    src = candidates[0]
+                    try:
+                        import shutil
+                        shutil.copy2(src, target)
+                        log.info(f"Copied {src.name} -> weights.safetensors for mlx-whisper")
+                    except Exception as e:
+                        log.warning(f"Could not copy safetensors file: {e}")
+
         try:
             if self.model_type == "gigaam":
                 from gigaam_mlx import load_model
@@ -178,7 +195,7 @@ class MLXBackend:
                 log.info(f"Loading GigaAM model from {model_path} with dtype={precision}")
                 self.model, self.tokenizer = load_model("rnnt", repo_id=model_path, dtype=precision)
             elif self.model_type == "whisper":
-                from mlx_whisper import load_model
+                from mlx_whisper.load_models import load_model
 
                 log.info(f"Loading Whisper MLX model from {model_path}")
                 self.model = load_model(model_path)
