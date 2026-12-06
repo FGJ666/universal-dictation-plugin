@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "universal-dictation-worker"
+version = "0.1.0"
+description = "Universal Dictation ASR Worker for LearnHarness (MLX + GGUF)"
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = [
+    "mlx>=0.20.0",
+    "mlx-whisper>=0.1.0",
+    "pywhispercpp>=1.0.0",
+    "numpy>=1.26.0",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8.0.0"]
+
+[tool.pytest.ini_options]
+markers = [
+    "integration: marks tests as integration tests requiring real model and MLX/whisper.cpp",
+]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+python_functions = ["test_*"]

@@ -1,0 +1,20 @@
+{
+  "name": "universal-dictation-plugin",
+  "version": "0.1.0",
+  "description": "Universal on-device dictation for LearnHarness — MLX (GigaAM) + GGUF (Whisper)",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:python": "cd python && python3 -m pytest tests/ -q",
+    "install:local": "node scripts/install-plugin-local.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0",
+    "typescript": "^5.7.0",
+    "vitest": "^3.0.0",
+    "@types/node": "^22.0.0"
+  }
+}
