@@ -1,7 +1,15 @@
 node_modules/
 dist/
-package-lock.json
 __pycache__/
 *.pyc
 *.egg-info/
-uv.lock
+.python-version
+*.log
+.DS_Store
+.vscode/
+.idea/
+.pytest_cache/
+.coverage
+# Lockfiles committed for reproducible builds:
+# package-lock.json
+# uv.lock
