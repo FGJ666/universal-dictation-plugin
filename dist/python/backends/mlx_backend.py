@@ -239,7 +239,7 @@ class MLXBackend:
                     self.stream = self.model.create_stream(self.tokenizer, future_context_ms=self.future_context_ms)
                 elif self.model_type == "whisper":
                     # mlx-whisper uses different API - we'll simulate streaming via chunked processing
-                    self.stream = WhisperStream(self.model, language=language)
+                    self.stream = WhisperStream(self.model, language=language, model_path=self.model_path or "")
                 else:
                     raise ValueError(f"Unknown model type: {self.model_type}")
 
@@ -356,9 +356,10 @@ class MLXBackend:
 class WhisperStream:
     """Stream wrapper for mlx-whisper to simulate streaming interface."""
 
-    def __init__(self, model, language: str = "auto"):
+    def __init__(self, model, language: str = "auto", model_path: str = ""):
         self.model = model
         self.language = language if language != "auto" else None
+        self.model_path = model_path
         self.buffer = np.array([], dtype=np.float32)
         self.chunk_size = 16000  # 1 second at 16kHz
 
@@ -372,8 +373,13 @@ class WhisperStream:
             self.buffer = self.buffer[self.chunk_size:]
 
             try:
-                result = self.model.transcribe(chunk, language=self.language, fp16=True)
-                return result.get("text", "").strip()
+                import mlx_whisper
+                kwargs: dict = {"fp16": True}
+                if self.language is not None:
+                    kwargs["language"] = self.language
+                result = mlx_whisper.transcribe(chunk, path_or_hf_repo=self.model_path, **kwargs)
+                text = result.get("text", "") if isinstance(result, dict) else ""
+                return str(text).strip()
             except Exception as e:
                 log.error(f"Whisper transcribe error: {e}")
                 return ""
@@ -384,8 +390,13 @@ class WhisperStream:
         """Transcribe remaining buffer."""
         if len(self.buffer) > 0:
             try:
-                result = self.model.transcribe(self.buffer, language=self.language, fp16=True)
-                return result.get("text", "").strip()
+                import mlx_whisper
+                kwargs: dict = {"fp16": True}
+                if self.language is not None:
+                    kwargs["language"] = self.language
+                result = mlx_whisper.transcribe(self.buffer, path_or_hf_repo=self.model_path, **kwargs)
+                text = result.get("text", "") if isinstance(result, dict) else ""
+                return str(text).strip()
             except Exception as e:
                 log.error(f"Whisper flush error: {e}")
                 return ""
