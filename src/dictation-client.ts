@@ -17,6 +17,10 @@ export interface DictationClientOptions {
   spawnOptions?: SpawnOptions;
   /** uv executable path (auto-detected if not provided) */
   uvExecutable?: string;
+  /** Python packages to install via `uv run --with`. When omitted, a default
+   * MLX set is used. Pass a GGUF-only set (e.g. ["pywhispercpp", "numpy"]) for
+   * whisper.cpp models so no git/network build is required. */
+  dependencies?: string[];
   /** Use direct Python execution instead of uv run (for testing) */
   useDirectPython?: boolean;
   /** Python executable to use when useDirectPython is true */
@@ -169,14 +173,17 @@ export class DictationClient extends EventEmitter {
       const serverFile = path.basename(this.options.serverScript);
 
       command = uvExe;
+      const deps = this.options.dependencies ?? [
+        'mlx',
+        'gigaam-mlx@git+https://github.com/aystream/gigaam-mlx.git@v0.4.1',
+        'mlx-whisper',
+        'pywhispercpp',
+        'numpy',
+      ];
       args = [
         'run',
         '--python', '3.13',
-        '--with', 'mlx',
-        '--with', 'gigaam-mlx@git+https://github.com/aystream/gigaam-mlx.git@v0.4.1',
-        '--with', 'mlx-whisper',
-        '--with', 'pywhispercpp',
-        '--with', 'numpy',
+        ...deps.flatMap((dep) => ['--with', dep]),
         'python',
         '-u',
         serverFile,
