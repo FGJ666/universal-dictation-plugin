@@ -338,14 +338,21 @@ export function activate(ctx: PluginBackendContext): () => void {
       if (!size || !["tiny", "small", "medium", "large"].includes(size)) {
         throw new Error("Invalid model size");
       }
-      // GitHub release URL for whisper.cpp ggml models
-      const url = `https://github.com/ggml-org/whisper.cpp/releases/download/v1.8.5/ggml-${size}.bin`;
+      // Map model size to pywhispercpp model names (Hugging Face ggerganov/whisper.cpp)
+      const modelNameMap: Record<string, string> = {
+        tiny: "tiny",
+        small: "small",
+        medium: "medium",
+        large: "large-v3", // latest large model
+      };
+      const modelName = modelNameMap[size];
+      const url = `https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-${modelName}.bin`;
       const targetDir = path.join(ctx.dataDirectory, "models");
       fs.mkdirSync(targetDir, { recursive: true });
-      const filePath = path.join(targetDir, `ggml-${size}.gguf`);
+      const filePath = path.join(targetDir, `ggml-${modelName}.bin`);
       const response = await fetch(url);
       if (!response.ok) {
-        throw new Error(`Failed to download model (HTTP ${response.status})`);
+        throw new Error(`Failed to download model (HTTP ${response.status}): ${url}`);
       }
       const arrayBuffer = await response.arrayBuffer();
       fs.writeFileSync(filePath, Buffer.from(arrayBuffer));
