@@ -1,0 +1,13 @@
+{
+  "apiVersion": 1,
+  "id": "universal-dictation",
+  "name": "Universal Dictation",
+  "version": "0.1.0",
+  "minAppVersion": "0.7.0",
+  "description": "On-device dictation with MLX (GigaAM, Whisper MLX) and GGUF (whisper.cpp) models. Auto-detects format. Multilingual.",
+  "author": "Community",
+  "license": "MIT",
+  "main": "main.js",
+  "backend": "backend.cjs",
+  "styles": "styles.css"
+}

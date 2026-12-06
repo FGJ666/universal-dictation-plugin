@@ -15,19 +15,25 @@ Language detection is on by default. You can also pick a specific language if au
 
 ## Install
 
-You need Node 20+ and Python 3.13+. The Python side pulls its own dependencies through `uv`, so you do not need to set up a virtualenv yourself.
+The repo ships a prebuilt `dist/`, so you can install without Node or npm. Clone it, then copy `dist/` into your LearnHarness plugins directory as `universal-dictation/dist/`:
 
 ```bash
 git clone <this repo>
+cp -r universal-dictation-plugin/dist "<plugins-dir>/universal-dictation/dist"
+```
+
+Or use the install script, which does the same copy safely:
+
+```bash
+node universal-dictation-plugin/scripts/install-plugin-local.mjs "<plugins-dir>"
+```
+
+If you want to build from source instead, you need Node 20+ and Python 3.13+:
+
+```bash
 cd universal-dictation-plugin
 npm install
 npm run build
-```
-
-Then copy the built plugin into LearnHarness. The install script does this for you if you point it at your plugins directory:
-
-```bash
-npm run install:local -- "/path/to/LearnHarness/data/plugins"
 ```
 
 Restart LearnHarness (Cmd+Q, then open it again). Go to Settings, open Community plugins, and enable Universal Dictation.
@@ -103,19 +109,25 @@ MIT
 
 ## Установка
 
-Нужны Node 20+ и Python 3.13+. Python-часть сама подтягивает зависимости через `uv`, отдельный virtualenv создавать не надо.
+В репозитории уже лежит готовый `dist/`, поэтому ставить можно без Node и npm. Склонируйте репозиторий и скопируйте `dist/` в папку плагинов LearnHarness как `universal-dictation/dist/`:
 
 ```bash
 git clone <этот репозиторий>
+cp -r universal-dictation-plugin/dist "<папка-плагинов>/universal-dictation/dist"
+```
+
+Или через скрипт установки — он делает то же копирование безопасно:
+
+```bash
+node universal-dictation-plugin/scripts/install-plugin-local.mjs "<папка-плагинов>"
+```
+
+Если хотите собрать из исходников, нужны Node 20+ и Python 3.13+:
+
+```bash
 cd universal-dictation-plugin
 npm install
 npm run build
-```
-
-Дальше скопируйте собранный плагин в LearnHarness. Скрипт установки сделает это сам, если указать папку плагинов:
-
-```bash
-npm run install:local -- "/путь/к/LearnHarness/data/plugins"
 ```
 
 Перезапустите LearnHarness (Cmd+Q, потом откройте снова). Зайдите в настройки, откройте Community plugins и включите Universal Dictation.
