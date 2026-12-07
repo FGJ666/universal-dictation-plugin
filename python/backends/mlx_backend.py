@@ -387,91 +387,141 @@ def normalize_whisper_language(language: Optional[str]) -> Optional[str]:
 class WhisperStream:
     """Stream wrapper for mlx-whisper to simulate a streaming interface.
 
-    mlx-whisper has no true streaming API: every call re-transcribes the whole
-    audio accumulated so far, so a single call costs O(buffer). To keep the total
-    work bounded we
+    mlx-whisper has no streaming API: every call decodes a zero-padded 30 s
+    window, so a call costs roughly the same (~1 s here, ~2 s while the language
+    is still being auto-detected) whatever the buffer length. To keep up with
+    speech and keep the transcript well formed we
 
-      * transcribe the first time after a short window, so words appear while the
+      * decode the first time after a short window, so words appear while the
         user is still speaking (a 2-4 s dictation must show text before it ends);
-      * afterwards use a cadence that grows with the buffer, so re-transcribing
-        the whole buffer stays roughly linear overall instead of quadratic;
-      * hand back only the characters past a monotonic cursor, so appending
-        replies never repeat text the caller already has.
+      * drive the cadence by backpressure: wait max(MIN_INTERVAL,
+        BACKPRESSURE_FACTOR * last_decode_seconds) of NEW audio, so a slow decode
+        can never push the next one further behind than it can recover;
+      * decode only the *uncommitted* window (buffer[window_start:]) and commit
+        it (freeze its words, advance window_start) on a long pause or when the
+        window would overflow, which keeps every decode cheap and the text stable;
+      * hand back only the words past a monotonic word cursor (never characters,
+        so a re-punctuated prefix can never glue two words together), holding the
+        last word back until the next decode confirms it.
     """
 
     SAMPLE_RATE = 16000
-    # First transcribe after ~1.2 s so the very first words show almost at once.
-    FIRST_INTERVAL_SECONDS = 1.2
-    # Steady-state cadence floor: cheap enough to run continuously.
-    MIN_INTERVAL_SECONDS = 2.5
-    # Cadence grows as this fraction of the buffer length, which keeps the cost
-    # of re-transcribing the whole buffer per second ~constant (1 / FRACTION)
-    # instead of growing without bound.
-    ADAPTIVE_FRACTION = 0.25
-    # Upper bound on the cadence, so a long session still refreshes the transcript
-    # at least this often (staleness vs. CPU trade-off).
-    MAX_INTERVAL_SECONDS = 8.0
+    # First decode after ~1 s of audio so words appear while the user speaks,
+    # even for a short 2-3 s dictation (the first call also warms up MLX).
+    FIRST_INTERVAL_SECONDS = 1.0
+    # Never decode more often than this (in seconds of audio), even when fast.
+    MIN_INTERVAL_SECONDS = 1.5
+    # Backpressure: wait this many times the previous decode's measured wall time
+    # before decoding again, so the loop keeps up with real time.
+    BACKPRESSURE_FACTOR = 1.5
+    # Decode at most this many seconds of uncommitted audio per window; a longer
+    # window is committed so the per-call cost stays bounded.
+    MAX_WINDOW_SECONDS = 10.0
+    # Trailing silence that ends a window (commit the words heard so far).
+    PAUSE_SECONDS = 0.5
+    SILENCE_RMS = 0.005
 
     def __init__(self, model, language: str = "auto", model_path: str = ""):
         self.model = model
         self.language = normalize_whisper_language(language)
         self.model_path = model_path
         self.buffer = np.array([], dtype=np.float32)  # All accumulated audio
-        self.full_transcript = ""  # Latest full transcription of the buffer
-        self.sent_chars = 0  # Characters of full_transcript already handed out
-        self.last_transcribe_samples = 0  # Samples at the last transcription
+        self.window_start = 0  # Sample index where the open (uncommitted) window begins
+        self.committed_words: list = []  # Frozen words of buffer[:window_start]
+        self.window_words: list = []  # Words of the latest decode of buffer[window_start:]
+        self.sent_words = 0  # Words already handed out (monotonic cursor)
+        self.last_decode_seconds = 0.0  # Measured wall time of the last decode
+        self.last_transcribe_samples = 0  # Buffer length at the last decode
 
     def _interval_samples(self) -> int:
-        """How much NEW audio to wait for before the next transcription."""
-        if not self.full_transcript:
-            seconds = self.FIRST_INTERVAL_SECONDS  # nothing shown yet: be quick
-        else:
-            buffer_seconds = len(self.buffer) / self.SAMPLE_RATE
-            seconds = min(
-                self.MAX_INTERVAL_SECONDS,
-                max(self.MIN_INTERVAL_SECONDS, buffer_seconds * self.ADAPTIVE_FRACTION),
-            )
+        """New audio to wait for before the next decode, from measured backpressure."""
+        if self.last_decode_seconds == 0.0:  # nothing measured yet: show text early
+            return int(self.FIRST_INTERVAL_SECONDS * self.SAMPLE_RATE)
+        seconds = max(self.MIN_INTERVAL_SECONDS, self.BACKPRESSURE_FACTOR * self.last_decode_seconds)
         return int(seconds * self.SAMPLE_RATE)
 
     def transcribe_partial(self, audio: np.ndarray) -> str:
-        """Accumulate audio and transcribe once enough NEW audio has arrived."""
+        """Accumulate audio and decode once enough NEW audio has arrived."""
         self.buffer = np.concatenate([self.buffer, audio])
         if len(self.buffer) - self.last_transcribe_samples >= self._interval_samples():
-            return self._transcribe_buffer()
+            return self._decode_window(final=False)
         return ""
 
     def flush(self) -> str:
-        """Transcribe any remaining audio and return the last unsent delta."""
-        if len(self.buffer) > self.last_transcribe_samples:
-            return self._transcribe_buffer()
-        return ""
+        """Decode the remaining audio, commit it, and return the last words."""
+        return self._decode_window(final=True)
 
-    def _transcribe_buffer(self) -> str:
-        """Transcribe the whole buffer and return only the text not sent yet."""
-        try:
-            import mlx_whisper
-            kwargs: dict = {"fp16": True}
-            if self.language is not None:
-                kwargs["language"] = self.language
-            # Provide previous transcript as prompt for consistent continuation
-            if self.full_transcript:
-                kwargs["initial_prompt"] = self.full_transcript
-            result = mlx_whisper.transcribe(self.buffer, path_or_hf_repo=self.model_path, **kwargs)
-            text = result.get("text", "") if isinstance(result, dict) else ""
-            text = str(text).strip()
-        except Exception as e:
-            log.error(f"Whisper transcribe error: {e}")
-            return ""
+    def _decode_window(self, final: bool) -> str:
+        """Decode buffer[window_start:] and return only the words not sent yet."""
+        window = self.buffer[self.window_start:]
+        if len(window) > 0:
+            try:
+                import mlx_whisper
+                kwargs: dict = {"fp16": True}
+                if self.language is not None:
+                    kwargs["language"] = self.language
+                started = time.perf_counter()
+                result = mlx_whisper.transcribe(window, path_or_hf_repo=self.model_path, **kwargs)
+                self.last_decode_seconds = time.perf_counter() - started
+                text = result.get("text", "") if isinstance(result, dict) else ""
+                text = str(text).strip()
+                # Auto-detect (language=None) runs an extra detection pass on every
+                # call (~1 s more here). Pin the language it found on the first
+                # non-empty decode so later decodes are ~2x cheaper; the caller
+                # still asked for "auto".
+                if self.language is None and text and isinstance(result, dict):
+                    detected = result.get("language")
+                    if isinstance(detected, str) and detected:
+                        self.language = detected
+            except Exception as e:
+                log.error(f"Whisper transcribe error: {e}")
+                return ""
+            self.last_transcribe_samples = len(self.buffer)
+            log.info(
+                "Whisper decode: window=%.2fs cost=%.2fs next_in=%.2fs"
+                % (
+                    len(window) / self.SAMPLE_RATE,
+                    self.last_decode_seconds,
+                    self._interval_samples() / self.SAMPLE_RATE,
+                )
+            )
+            self.window_words = text.split()
 
-        # Emit only what is past the cursor. The cursor advances by exactly what
-        # we hand out (and never goes backwards), so a re-punctuated or rewritten
-        # earlier prefix is never sent twice and the final flush never repeats
-        # text that already went out as a partial.
-        delta = text[self.sent_chars:]
-        self.sent_chars += len(delta)
-        self.full_transcript = text
-        self.last_transcribe_samples = len(self.buffer)
+        delta = self._emit(final)
+        if final or self._window_full(window) or self._window_ended(window):
+            self._commit()
         return delta
+
+    def _emit(self, final: bool) -> str:
+        """Return the words past the cursor, space-joined; hold the last word back."""
+        words = self.committed_words + self.window_words
+        # A partial holds the last word back: the model may still re-punctuate it,
+        # and stopping on a word boundary keeps every reply's join clean.
+        end = len(words) if final else max(0, len(words) - 1)
+        end = max(end, self.sent_words)  # the cursor never goes backwards
+        new = words[self.sent_words:end]
+        delta = " ".join(new)
+        if delta and self.sent_words:
+            delta = " " + delta
+        self.sent_words += len(new)
+        return delta
+
+    def _window_full(self, window: np.ndarray) -> bool:
+        return len(window) >= int(self.MAX_WINDOW_SECONDS * self.SAMPLE_RATE)
+
+    def _window_ended(self, window: np.ndarray) -> bool:
+        """True when the window ends in a long-enough pause (trailing silence)."""
+        pause = int(self.PAUSE_SECONDS * self.SAMPLE_RATE)
+        if len(window) < pause:
+            return False
+        tail = window[-pause:]
+        return float(np.sqrt(np.mean(np.square(tail)))) < self.SILENCE_RMS
+
+    def _commit(self) -> None:
+        """Freeze the open window's words and start a new window after them."""
+        self.committed_words = self.committed_words + self.window_words
+        self.window_start = len(self.buffer)
+        self.window_words = []
 
 
 if __name__ == "__main__":

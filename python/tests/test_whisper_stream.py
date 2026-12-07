@@ -1,27 +1,27 @@
 """Regression tests for the Whisper MLX streaming path.
 
-Two defects are covered here:
+Defects covered here:
 
 1. Language: the plugin/host auto-detect code "multi" (and region codes such as
-   "zh-TW") was passed verbatim to ``mlx_whisper.transcribe``, which only accepts
-   its own language table (or ``None``). It raised
-   ``ValueError("Unsupported language: multi")``; ``WhisperStream`` swallowed it
-   and returned ``""`` for every reply, so a Whisper MLX model never delivered any
-   text (GigaAM ignores the language code, so it was unaffected).
+   "zh-TW") was passed verbatim to ``mlx_whisper.transcribe``, which raised
+   ``ValueError`` and made ``WhisperStream`` return "" for every reply.
 
-2. Latency/delta contract: partials used to arrive only once every 5 s of new
-   audio, so a 2-4 s dictation showed nothing while the user spoke, and the
-   ``startswith``-else-whole-transcript delta duplicated the transcript whenever
-   the model re-punctuated. Now the first partial arrives after ~1.2 s and each
-   reply is only the not-yet-sent tail (a monotonic cursor).
+2. Latency: partials used to arrive only once every 5 s of new audio, so a 2-4 s
+   dictation showed nothing while the user spoke. The cadence is now driven by
+   backpressure from the measured decode time.
 
-These tests use a fake ``mlx_whisper`` module that reproduces mlx-whisper's own
-language validation and a growing, re-punctuating transcript, so no model weights
-or MLX install are required.
+3. Delta contract: the old ``startswith``-else-whole-text delta duplicated the
+   transcript on re-punctuation, and a character cursor glued words at the join
+   ("attendson"). ``WhisperStream`` now hands back whole words past a monotonic
+   word cursor, holding the last word back until the next decode confirms it.
+
+4. Window/commit: only the uncommitted window (buffer[window_start:]) is decoded,
+   and it is committed (frozen) on a pause or when it would overflow.
+
+These tests use a fake ``mlx_whisper`` module (no weights / MLX needed).
 
 NOTE: ``backends.mlx_backend`` reads its test-mode flag at import time, so it is
-imported lazily inside each test (after the env is set) to keep the sibling test
-modules running in test mode.
+imported lazily inside each test to keep the sibling test modules in test mode.
 """
 import sys
 import types
@@ -37,13 +37,16 @@ SAMPLE_RATE = 16000
 # Languages the fake mlx-whisper accepts (mirrors mlx_whisper.tokenizer.LANGUAGES).
 SUPPORTED = {"en", "ru", "de", "zh", "fr", "es"}
 
-# A sentence whose punctuation sits on interior words, so as the reveal grows the
-# transcript gains punctuation between calls (a prefix-preserving "re-punctuate").
-FINAL_TEXT = "The transformer attention mechanism, explains queries, keys and values."
-FINAL_WORDS = FINAL_TEXT.split(" ")
-WORDS_PER_SECOND = 3.0  # ~1.2 s of audio already yields 3 words -> text while speaking
+FINAL_WORDS = "The transformer attention mechanism explains queries keys and values".split()
+FINAL_TEXT = " ".join(FINAL_WORDS)
+WORDS_PER_SECOND = 3.0  # 1 s of audio already yields 3 words
 
 _FAKE_CALLS: list = []
+
+
+def _speech(samples):
+    """Non-silent audio, so the pause detector does not commit between decodes."""
+    return np.full(samples, 0.1, dtype=np.float32)
 
 
 def _fake_transcribe(audio, *, path_or_hf_repo, **kwargs):
@@ -52,9 +55,8 @@ def _fake_transcribe(audio, *, path_or_hf_repo, **kwargs):
     language = kwargs.get("language")
     if language is not None and language not in SUPPORTED:
         raise ValueError(f"Unsupported language: {language}")
-    seconds = len(audio) / SAMPLE_RATE
-    words = min(len(FINAL_WORDS), max(1, int(seconds * WORDS_PER_SECOND)))
-    return {"text": " ".join(FINAL_WORDS[:words])}
+    n = min(len(FINAL_WORDS), max(1, int(len(audio) / SAMPLE_RATE * WORDS_PER_SECOND)))
+    return {"text": " ".join(FINAL_WORDS[:n]), "language": "en"}
 
 
 def _install_fake_mlx_whisper(monkeypatch, transcribe=_fake_transcribe):
@@ -72,6 +74,12 @@ def _install_fake_mlx_whisper(monkeypatch, transcribe=_fake_transcribe):
 @pytest.fixture
 def fake_mlx_whisper(monkeypatch):
     return _install_fake_mlx_whisper(monkeypatch)
+
+
+def _make_stream(language="multi"):
+    from backends.mlx_backend import WhisperStream
+
+    return WhisperStream(model=object(), language=language, model_path="/tmp/none")
 
 
 class TestNormalizeWhisperLanguage:
@@ -99,18 +107,20 @@ class TestNormalizeWhisperLanguage:
 
 class TestLanguageForwarding:
     def test_multi_is_not_forwarded_to_mlx_whisper(self, fake_mlx_whisper):
-        from backends.mlx_backend import WhisperStream
-
-        stream = WhisperStream(model=object(), language="multi", model_path="/tmp/none")
-        stream.transcribe_partial(np.zeros(16000 * 3, dtype=np.float32))
+        stream = _make_stream("multi")
+        stream.transcribe_partial(_speech(SAMPLE_RATE))
         assert "language" not in _FAKE_CALLS[0]
 
     def test_explicit_language_is_forwarded_unchanged(self, fake_mlx_whisper):
-        from backends.mlx_backend import WhisperStream
-
-        stream = WhisperStream(model=object(), language="en", model_path="/tmp/none")
-        stream.transcribe_partial(np.zeros(16000 * 3, dtype=np.float32))
+        stream = _make_stream("en")
+        stream.transcribe_partial(_speech(SAMPLE_RATE))
         assert _FAKE_CALLS[0]["language"] == "en"
+
+    def test_detected_language_is_pinned_after_first_decode(self, fake_mlx_whisper):
+        stream = _make_stream("multi")
+        assert stream.language is None
+        stream.transcribe_partial(_speech(SAMPLE_RATE))
+        assert stream.language == "en"  # fake reports "en"; later calls skip detection
 
     def test_fake_reproduces_the_original_failure(self, fake_mlx_whisper):
         # Guard the fixture: passing "multi" straight through is what the bug did.
@@ -120,88 +130,125 @@ class TestLanguageForwarding:
             )
 
 
-class TestFirstPartialTiming:
-    def test_first_non_empty_delta_within_1_5s(self, fake_mlx_whisper):
+class TestBackpressure:
+    def test_first_interval_before_any_measurement(self):
         from backends.mlx_backend import WhisperStream
 
-        stream = WhisperStream(model=object(), language="multi", model_path="/tmp/none")
+        stream = _make_stream()
+        assert stream._interval_samples() == int(WhisperStream.FIRST_INTERVAL_SECONDS * SAMPLE_RATE)
+
+    def test_interval_follows_measured_cost(self):
+        from backends.mlx_backend import WhisperStream
+
+        stream = _make_stream()
+        stream.last_decode_seconds = 2.0
+        assert stream._interval_samples() == int(WhisperStream.BACKPRESSURE_FACTOR * 2.0 * SAMPLE_RATE)
+        stream.last_decode_seconds = 0.5  # below the floor
+        assert stream._interval_samples() == int(WhisperStream.MIN_INTERVAL_SECONDS * SAMPLE_RATE)
+
+    def test_decode_records_its_measured_cost(self, fake_mlx_whisper):
+        stream = _make_stream()
+        assert stream.last_decode_seconds == 0.0
+        stream.transcribe_partial(_speech(SAMPLE_RATE))
+        assert stream.last_decode_seconds > 0.0
+
+
+class TestFirstPartialTiming:
+    def test_first_non_empty_delta_within_1_5s(self, fake_mlx_whisper):
+        stream = _make_stream()
         samples = 0
-        first_delta = None
         first_at = None
         while samples < SAMPLE_RATE * 2:
             samples += SAMPLE_RATE // 10  # 0.1 s chunks
-            delta = stream.transcribe_partial(np.zeros(SAMPLE_RATE // 10, dtype=np.float32))
+            delta = stream.transcribe_partial(_speech(SAMPLE_RATE // 10))
             if delta and first_at is None:
-                first_delta, first_at = delta, samples
+                first_at = samples
                 break
         assert first_at is not None, "no partial text arrived while speaking"
         assert first_at <= int(1.5 * SAMPLE_RATE)
-        assert first_delta == "The transformer attention"
 
 
 class TestDeltaContract:
-    def test_deltas_concatenate_to_final_text_without_duplication(self, fake_mlx_whisper):
-        from backends.mlx_backend import WhisperStream
-
-        stream = WhisperStream(model=object(), language="multi", model_path="/tmp/none")
+    def test_deltas_concatenate_to_final_text_with_space_at_join(self, fake_mlx_whisper):
+        stream = _make_stream()
         deltas = []
-        for _ in range(30):  # 30 * 0.2 s = 6 s, enough to reveal the whole sentence
-            delta = stream.transcribe_partial(np.zeros(SAMPLE_RATE // 5, dtype=np.float32))
+        for _ in range(40):  # 40 * 0.2 s = 8 s, still one window (no pause commit)
+            delta = stream.transcribe_partial(_speech(SAMPLE_RATE // 5))
             if delta:
                 deltas.append(delta)
-        final = stream.flush()
-        if final:
-            deltas.append(final)
+        tail = stream.flush()
+        if tail:
+            deltas.append(tail)
 
-        # Each reply is only the not-yet-sent tail, so appending them reproduces
-        # the transcript exactly (a duplicated fallback would make this longer).
-        assert "".join(deltas) == FINAL_TEXT
-        assert len(deltas) >= 2  # the reveal happened over several partials
+        assert len(deltas) >= 2
+        assert "".join(deltas) == FINAL_TEXT  # exact, including spacing
+        assert deltas[0][0] != " "  # first reply has no leading space
+        assert all(d.startswith(" ") for d in deltas[1:])  # every later join carries one space
 
-    def test_rewriting_earlier_text_does_not_duplicate(self, monkeypatch):
-        from backends.mlx_backend import WhisperStream
-
-        # The model re-capitalizes the first word on the second call, so the new
-        # transcript no longer starts with what was already sent. The old
-        # ``startswith``-else-whole-text code would have re-sent everything.
+    def test_rewriting_earlier_text_does_not_glue(self, monkeypatch):
+        # The model re-capitalizes and re-punctuates: a character cursor turned
+        # "mechanism." + "explains" into "mechanism.explains".
         script = [
-            "the transformer attention",
-            "The transformer attention mechanism",
-            "The transformer attention mechanism explains queries keys and values",
+            "the transformer attention mechanism.",
+            "The transformer attention mechanism explains queries.",
         ]
         calls = {"n": 0}
 
         def scripted(audio, *, path_or_hf_repo, **kwargs):
             text = script[min(calls["n"], len(script) - 1)]
             calls["n"] += 1
-            return {"text": text}
+            return {"text": text, "language": "en"}
 
         _install_fake_mlx_whisper(monkeypatch, scripted)
-        stream = WhisperStream(model=object(), language="en", model_path="/tmp/none")
-        deltas = [stream.transcribe_partial(np.zeros(SAMPLE_RATE * 3, dtype=np.float32)) for _ in range(3)]
-
-        assert deltas[0] == script[0]
-        # Only the unsent tail, never the whole (rewritten) transcript.
-        assert deltas[1] == script[1][len(script[0]):] == " mechanism"
-        assert deltas[1] != script[1]
-        # No characters are emitted twice; only the stale first letter differs.
-        joined = "".join(deltas)
-        assert len(joined) == len(script[2])
-        assert joined[1:] == script[2][1:]
+        stream = _make_stream("en")
+        first = stream.transcribe_partial(_speech(SAMPLE_RATE))
+        rest = stream.flush()
+        assert first + rest == "the transformer attention mechanism explains queries."
+        assert "mechanism.explains" not in first + rest
 
     def test_done_does_not_repeat_streamed_text(self, fake_mlx_whisper):
-        from backends.mlx_backend import WhisperStream
-
-        stream = WhisperStream(model=object(), language="multi", model_path="/tmp/none")
+        stream = _make_stream()
         streamed = []
-        for _ in range(30):
-            delta = stream.transcribe_partial(np.zeros(SAMPLE_RATE // 5, dtype=np.float32))
+        for _ in range(40):
+            delta = stream.transcribe_partial(_speech(SAMPLE_RATE // 5))
             if delta:
                 streamed.append(delta)
         done = stream.flush()
         # Streamed partials plus the final delta equal the transcript exactly:
         # nothing already streamed is repeated in 'done'.
         assert "".join(streamed) + done == FINAL_TEXT
+
+
+class TestWindowCommit:
+    def test_window_commits_when_it_overflows(self, fake_mlx_whisper):
+        from backends.mlx_backend import WhisperStream
+
+        stream = _make_stream()
+        for _ in range(int(WhisperStream.MAX_WINDOW_SECONDS) + 5):  # > one window of speech
+            stream.transcribe_partial(_speech(SAMPLE_RATE))
+        assert stream.window_start > 0, "the window was never committed"
+        assert stream.committed_words, "committed text is empty"
+        # the open window stays bounded by MAX_WINDOW_SECONDS
+        open_window = len(stream.buffer) - stream.window_start
+        assert open_window <= int(WhisperStream.MAX_WINDOW_SECONDS * SAMPLE_RATE) + SAMPLE_RATE
+
+    def test_window_commits_on_a_pause(self, fake_mlx_whisper):
+        stream = _make_stream()
+        # silence ends the window immediately, committing the words heard so far
+        stream.transcribe_partial(np.zeros(SAMPLE_RATE, dtype=np.float32))
+        assert stream.window_start == SAMPLE_RATE
+        assert stream.committed_words
+
+    def test_committed_words_are_frozen(self, fake_mlx_whisper):
+        from backends.mlx_backend import WhisperStream
+
+        stream = _make_stream()
+        for _ in range(int(WhisperStream.MAX_WINDOW_SECONDS) + 5):
+            stream.transcribe_partial(_speech(SAMPLE_RATE))
+        frozen = list(stream.committed_words)
+        assert frozen
+        stream.transcribe_partial(_speech(SAMPLE_RATE))
+        assert stream.committed_words[: len(frozen)] == frozen
 
 
 class TestBackendSessionLanguage:
