@@ -58,7 +58,7 @@ def detect_model_format(model_path: str) -> Optional[str]:
 
     Returns:
         'mlx' for MLX models (config.json + weights.safetensors)
-        'gguf' for GGUF models (.gguf file)
+        'gguf' for GGUF/GGML models (.gguf or .bin file)
         None for unknown
     """
     p = Path(model_path)
@@ -66,12 +66,15 @@ def detect_model_format(model_path: str) -> Optional[str]:
     if not p.exists():
         return None
 
-    # Check for GGUF file (takes priority if both exist)
-    if p.is_file() and p.suffix == ".gguf":
+    # Check for GGUF/GGML file (takes priority if both exist)
+    if p.is_file() and p.suffix in (".gguf", ".bin"):
         return "gguf"
     if p.is_dir():
         gguf_files = list(p.glob("*.gguf"))
         if gguf_files:
+            return "gguf"
+        bin_files = list(p.glob("*.bin"))
+        if bin_files:
             return "gguf"
 
     # Check for MLX model (config.json + any .safetensors file)
@@ -149,7 +152,7 @@ class DictationServer:
         if fmt is None:
             return {
                 "type": "load-error",
-                "message": f"Unable to detect model format at {model_path}. Expected MLX (config.json + any .safetensors weights file) or GGUF (.gguf file).",
+                "message": f"Unable to detect model format at {model_path}. Expected MLX (config.json + any .safetensors weights file) or GGUF/GGML (.gguf or .bin file).",
             }
 
         log.info(f"Detected model format: {fmt}")
