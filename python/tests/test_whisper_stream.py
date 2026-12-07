@@ -202,6 +202,9 @@ class TestDeltaContract:
         _install_fake_mlx_whisper(monkeypatch, scripted)
         stream = _make_stream("en")
         first = stream.transcribe_partial(_speech(SAMPLE_RATE))
+        # New audio below the decode interval: the next decode is the final
+        # flush, which is where the model re-punctuates the earlier text.
+        stream.transcribe_partial(_speech(SAMPLE_RATE // 2))
         rest = stream.flush()
         assert first + rest == "the transformer attention mechanism explains queries."
         assert "mechanism.explains" not in first + rest
@@ -249,6 +252,103 @@ class TestWindowCommit:
         assert frozen
         stream.transcribe_partial(_speech(SAMPLE_RATE))
         assert stream.committed_words[: len(frozen)] == frozen
+
+
+class TestFinalFlushLatency:
+    """The final flush must not burn a redundant mlx-whisper decode.
+
+    LearnHarness stops waiting 2.6 s after it asks to stop; every mlx-whisper
+    call costs ~1-2 s here (a zero-padded 30 s window), so a redundant final
+    decode is what pushes the last words into the "recognised after ..." notice.
+    """
+
+    def test_flush_without_new_audio_does_not_decode(self, fake_mlx_whisper):
+        from backends.mlx_backend import WhisperStream
+
+        stream = _make_stream()
+        first = stream.transcribe_partial(_speech(SAMPLE_RATE))  # one real decode
+        assert len(_FAKE_CALLS) == 1
+        last_transcribe = stream.last_transcribe_samples
+
+        tail = stream.flush()  # no new audio arrived since the decode
+
+        assert len(_FAKE_CALLS) == 1, "flush re-decoded with no new audio"
+        assert stream.last_transcribe_samples == last_transcribe
+        # The held-back word is released, and the transcript stays exact.
+        assert tail.strip() == FINAL_WORDS[2]  # "attention", held by the partial
+        assert first + tail == " ".join(FINAL_WORDS[:3])
+
+    def test_release_returns_held_word_without_decoding(self, fake_mlx_whisper):
+        stream = _make_stream()
+        stream.transcribe_partial(_speech(SAMPLE_RATE))
+        calls = len(_FAKE_CALLS)
+
+        held = stream.release()
+
+        assert len(_FAKE_CALLS) == calls, "release decoded"
+        assert held.strip() == FINAL_WORDS[2]
+        # The cursor has moved past the held word: the final flush adds nothing.
+        assert stream.flush() == ""
+
+    def test_flush_still_decodes_genuinely_new_audio(self, fake_mlx_whisper):
+        stream = _make_stream()
+        stream.transcribe_partial(_speech(SAMPLE_RATE))
+        before = len(_FAKE_CALLS)
+        # New audio below the decode interval: no partial decode happened...
+        stream.transcribe_partial(_speech(SAMPLE_RATE // 4))
+        assert len(_FAKE_CALLS) == before
+
+        stream.flush()  # ...but the flush must still decode it
+
+        assert len(_FAKE_CALLS) == before + 1
+
+    def test_finish_emits_held_words_as_text_before_done(self, fake_mlx_whisper, monkeypatch):
+        import base64
+
+        import backends.mlx_backend as mb
+
+        monkeypatch.setattr(mb, "TEST_MODE", False)  # exercise the real Whisper path
+        backend = mb.MLXBackend()
+        backend.model = object()
+        backend.model_type = "whisper"
+        backend.model_path = "/tmp/none"
+        assert backend.start_session("s1", "en") is None
+
+        audio = base64.b64encode((np.full(SAMPLE_RATE, 1000, dtype=np.int16)).tobytes()).decode()
+        partial = backend.process_audio("s1", audio)
+        assert partial["type"] == "text"
+
+        replies: list = []
+        result = backend.finish_session("s1", emit=replies.append)
+
+        # The held word is sent as a text reply, before the done reply.
+        assert [r["type"] for r in replies] == ["text"]
+        assert replies[0]["session"] == "s1"
+        assert replies[0]["text"].strip() == FINAL_WORDS[2]
+        assert result["type"] == "done"
+        # No word is sent twice: the partial, the early text and the done reply
+        # together are exactly the words the decode found.
+        assert (partial["text"] + replies[0]["text"] + result["text"]).strip() == " ".join(FINAL_WORDS[:3])
+
+    def test_finish_without_emit_still_returns_done(self, fake_mlx_whisper, monkeypatch):
+        import base64
+
+        import backends.mlx_backend as mb
+
+        monkeypatch.setattr(mb, "TEST_MODE", False)
+        backend = mb.MLXBackend()
+        backend.model = object()
+        backend.model_type = "whisper"
+        backend.model_path = "/tmp/none"
+        backend.start_session("s1", "en")
+
+        audio = base64.b64encode((np.full(SAMPLE_RATE, 1000, dtype=np.int16)).tobytes()).decode()
+        backend.process_audio("s1", audio)
+
+        result = backend.finish_session("s1")  # no emit callback
+
+        assert result["type"] == "done"
+        assert "text" in result
 
 
 class TestBackendSessionLanguage:
