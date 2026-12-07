@@ -130,6 +130,10 @@ export class DictationClient extends EventEmitter {
   private shutdownResolve: (() => void) | null = null;
   private readonly requestQueue: OutgoingRequest[] = [];
   private isProcessingQueue = false;
+  /** Set once an intentional stop/shutdown begins, so a clean exit is not a crash. */
+  private expectingExit = false;
+  /** Bounded tail of the worker's stderr, kept to explain an unexpected exit. */
+  private stderrTailBuffer = '';
 
   constructor(options: DictationClientOptions, events: DictationEvents = {}) {
     super();
@@ -141,10 +145,24 @@ export class DictationClient extends EventEmitter {
     return this.child !== null && !this.child.killed;
   }
 
+  /** True once this worker has been intentionally asked to stop. */
+  get exitExpected(): boolean {
+    return this.expectingExit;
+  }
+
+  /** The last ~2 KB of the worker's stderr, for diagnosing an unexpected exit. */
+  get stderrTail(): string {
+    return this.stderrTailBuffer;
+  }
+
   async start(): Promise<number> {
     if (this.isRunning()) {
       throw new Error('Client already started');
     }
+
+    // A fresh worker is not being torn down and has produced no stderr yet.
+    this.expectingExit = false;
+    this.stderrTailBuffer = '';
 
     this.loadPromise = new Promise((resolve, reject) => {
       this.loadResolve = resolve;
@@ -221,6 +239,7 @@ export class DictationClient extends EventEmitter {
   }
 
   async stop(): Promise<void> {
+    this.expectingExit = true;
     if (!this.isRunning()) return;
 
     this.activeSession = null;
@@ -256,6 +275,7 @@ export class DictationClient extends EventEmitter {
   }
 
   async shutdown(): Promise<void> {
+    this.expectingExit = true;
     if (!this.isRunning()) return;
 
     // If stdin is not writable, the process has already exited or is closing
@@ -347,6 +367,8 @@ export class DictationClient extends EventEmitter {
   private handleStderr(chunk: Buffer): void {
     // Never treat stderr as protocol - emit as separate stderr event
     const data = chunk.toString();
+    // Keep only the most recent ~2 KB so an unexpected exit can explain itself.
+    this.stderrTailBuffer = (this.stderrTailBuffer + data).slice(-2048);
     this.events.onStderr?.(data);
     this.emit('stderr', data);
   }

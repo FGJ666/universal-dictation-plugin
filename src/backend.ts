@@ -255,6 +255,10 @@ export function activate(ctx: PluginBackendContext): () => void {
 
     pythonExecutable = discoverPython(settings.pythonPath);
 
+    // The instance whose events these are; compared at exit time so a worker we
+    // already replaced can never touch the live engine.
+    let client: DictationClient | undefined;
+
     const events: DictationEvents = {
       onLoaded: (loadMs) => {
         engineState = "ready";
@@ -271,9 +275,15 @@ export function activate(ctx: PluginBackendContext): () => void {
         console.error("[Universal Dictation] Python process error:", err.message);
       },
       onProcessExit: (code, signal) => {
+        // A worker we already stopped/replaced is not the engine any more:
+        // ignore its exit entirely so it cannot clobber the current one.
+        if (dictationClient !== client) return;
+        // An exit we asked for (stop/restart/dispose) is not a crash.
+        if (client?.exitExpected) return;
         if (engineState !== "unloaded") {
           engineState = "error";
-          engineError = `Python process exited unexpectedly (code=${code}, signal=${signal})`;
+          const tail = client?.stderrTail ?? "";
+          engineError = `Python process exited unexpectedly (code=${code}, signal=${signal})` + (tail ? `\n${tail}` : "");
           changed();
         }
         dictationClient = undefined;
@@ -298,10 +308,11 @@ export function activate(ctx: PluginBackendContext): () => void {
       dependencies: dependenciesFor(settings.modelPath),
     };
 
-    dictationClient = new DictationClient(clientOptions, events);
+    client = new DictationClient(clientOptions, events);
+    dictationClient = client;
 
     try {
-      await dictationClient.start();
+      await client.start();
     } catch (err) {
       engineState = "error";
       engineError = err instanceof Error ? err.message : String(err);
