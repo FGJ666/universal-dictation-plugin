@@ -74,7 +74,6 @@ export function mountInstallation(
   const widgets: PluginWidgetHandle<unknown>[] = [];
   let rendered = "";
   let wasReady: boolean | undefined;
-  let downloading = false;
 
   const act = async (operation: string, payload?: unknown) => {
     try {
@@ -90,29 +89,6 @@ export function mountInstallation(
     parent.append(slot);
     widgets.push(ctx.ui.mountButton(slot, { label, onClick, variant, size: "sm" }, { signal }) as PluginWidgetHandle<unknown>);
   };
-
-  async function handleDownloadModel(size: string): Promise<void> {
-    if (downloading) return;
-    downloading = true;
-    // Trigger re-render to show loading state
-    const currentStatus = store.current();
-    if (currentStatus) {
-      store.publish({
-        ...currentStatus,
-        install: { phase: "downloading-model", done: 0, total: 0 },
-      });
-    }
-    try {
-      await act("download-model", { size });
-      showToast(card, `Model "${size}" downloaded successfully`, "success");
-    } catch (error) {
-      showToast(card, `Download failed: ${error instanceof Error ? error.message : String(error)}`, "error");
-    } finally {
-      downloading = false;
-      // Refresh status to update the card
-      await store.refresh().catch(() => undefined);
-    }
-  }
 
   function render(status: Status): void {
     const ready = status.modelInstalled;
@@ -137,7 +113,7 @@ export function mountInstallation(
         node("div", "gigaam-state", "This computer is not supported"),
         node("p", "gigaam-muted", "On-device dictation requires macOS (Apple Silicon) or Linux with MLX support.")
       );
-    } else if (busy || downloading) {
+    } else if (busy) {
       card.append(node("div", "gigaam-state", `${PHASES[install.phase] || "Downloading the model"}…`));
       const progress = node("div", "gigaam-progress");
       progress.append(node("i"));
@@ -165,16 +141,6 @@ export function mountInstallation(
       const actions = node("div", "gigaam-actions");
       card.append(actions);
       button(actions, "Retry", () => act("warm"), "default");
-      button(actions, "Download model", () => handleDownloadModel(status.settings.modelSize), "outline");
-      // Select model button - opens dialog with available models
-      const selectModelSlot = node("span");
-      actions.append(selectModelSlot);
-      widgets.push(ctx.ui.mountButton(selectModelSlot, {
-        label: "Select model…",
-        variant: "secondary",
-        size: "sm",
-        onClick: () => openModelSelectorDialog(ctx, store, signal),
-      }, { signal }));
     } else {
       const engine = status.engine;
       const line =
@@ -197,16 +163,6 @@ export function mountInstallation(
       const actions = node("div", "gigaam-actions");
       card.append(actions);
       button(actions, "Restart engine", () => act("restart-engine"), "outline");
-      button(actions, "Download model", () => handleDownloadModel(status.settings.modelSize), "outline");
-      // Select model button - allows changing to a different model
-      const selectModelSlot = node("span");
-      actions.append(selectModelSlot);
-      widgets.push(ctx.ui.mountButton(selectModelSlot, {
-        label: "Select model…",
-        variant: "secondary",
-        size: "sm",
-        onClick: () => openModelSelectorDialog(ctx, store, signal),
-      }, { signal }));
     }
     if (wasReady === false && ready) options.onReady?.();
     wasReady = ready;
@@ -491,6 +447,7 @@ function settingsRows(
   ctx?: PluginFrontendContext,
   store?: StatusStore,
   signal?: AbortSignal,
+  toastContainer?: HTMLElement,
 ): PluginSettingsSchema["rows"] {
   const settings: Settings = status.settings;
   return [
@@ -554,20 +511,6 @@ function settingsRows(
       onChange: (unloadAfterMinutes: number) => change({ unloadAfterMinutes }),
     },
     {
-      key: "modelSize",
-      type: "dropdown",
-      label: "Whisper model size",
-      value: settings.modelSize,
-      description: "Select the Whisper model size to download when you press “Download model”.",
-      options: [
-        { value: "tiny", label: "Tiny (~150 MB)" },
-        { value: "small", label: "Small (~500 MB)" },
-        { value: "medium", label: "Medium (~1.5 GB)" },
-        { value: "large", label: "Large (~3 GB)" },
-      ],
-      onChange: (modelSize: string) => change({ modelSize }),
-    },
-    {
       key: "modelPath",
       type: "dropdown",
       label: "Model",
@@ -578,6 +521,29 @@ function settingsRows(
         if (modelPath === "__custom__") {
           await openCustomModelDialog(ctx!, store!, signal!);
           store!.refresh();
+          return;
+        }
+        const selectedModel = modelOptions.find((m) => m.path === modelPath);
+        if (selectedModel && !selectedModel.installed) {
+          const sizeLabel = selectedModel.sizeBytes ? formatBytes(selectedModel.sizeBytes) : "unknown size";
+          const confirmed = window.confirm(`Download ${selectedModel.label} (${sizeLabel})?`);
+          if (!confirmed) {
+            return;
+          }
+          if (toastContainer) {
+            showToast(toastContainer, `Downloading ${selectedModel.label}…`, "info");
+          }
+          try {
+            await ctx!.call<Status>("download-model", { modelId: selectedModel.id });
+            if (toastContainer) {
+              showToast(toastContainer, `Model "${selectedModel.label}" downloaded successfully`, "success");
+            }
+            change({ modelPath: selectedModel.path });
+          } catch (error) {
+            if (toastContainer) {
+              showToast(toastContainer, `Download failed: ${error instanceof Error ? error.message : String(error)}`, "error");
+            }
+          }
         } else {
           change({ modelPath });
         }
@@ -612,7 +578,7 @@ export function mountSettings(container: HTMLElement, ctx: PluginFrontendContext
   };
 
   const apply = (status: Status) => {
-    const schema = { rows: settingsRows(status, change, modelOptions, ctx, store, signal) };
+    const schema = { rows: settingsRows(status, change, modelOptions, ctx, store, signal, panel) };
     if (rows) rows.update(schema);
     else rows = ctx.ui.mountSettingsRows(rowsSlot, schema, { signal });
   };
