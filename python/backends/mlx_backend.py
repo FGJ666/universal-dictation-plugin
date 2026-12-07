@@ -356,6 +356,34 @@ class MLXBackend:
         self.model_path = None
 
 
+# Language codes that mean "let the model detect the language". The plugin and
+# LearnHarness (which mirrors Deepgram) both use "multi" for auto-detect, but
+# mlx-whisper instead expects None and rejects any code outside its own table
+# (including "multi" and region codes like "zh-TW"). Passing one of those through
+# makes mlx_whisper.transcribe raise ValueError, which _transcribe_buffer
+# swallows -> every partial and the final flush return "" and no transcript is
+# ever delivered. GigaAM ignores the language code, so only the Whisper MLX path
+# was affected.
+WHISPER_AUTO_LANGUAGE_CODES = {"", "auto", "multi"}
+
+
+def normalize_whisper_language(language: Optional[str]) -> Optional[str]:
+    """Map a plugin/host language code to one mlx-whisper accepts, or None (auto)."""
+    if not language:
+        return None
+    code = language.strip().lower().replace("_", "-")
+    if code in WHISPER_AUTO_LANGUAGE_CODES:
+        return None
+    base = code.split("-", 1)[0]
+    try:
+        from mlx_whisper.tokenizer import LANGUAGES
+
+        return base if base in LANGUAGES else None
+    except Exception:
+        # mlx-whisper not importable yet: the base code is what it expects.
+        return base
+
+
 class WhisperStream:
     """Stream wrapper for mlx-whisper to simulate streaming interface.
 
@@ -369,7 +397,7 @@ class WhisperStream:
 
     def __init__(self, model, language: str = "auto", model_path: str = ""):
         self.model = model
-        self.language = language if language != "auto" else None
+        self.language = normalize_whisper_language(language)
         self.model_path = model_path
         self.buffer = np.array([], dtype=np.float32)  # All accumulated audio
         self.full_transcript = ""  # Complete transcription so far
