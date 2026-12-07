@@ -99,12 +99,12 @@ function scanLocalMlxModels(): ModelOption[] {
 }
 
 /** Get all available models (remote GGUF + local MLX). */
-export async function listAvailableModels(currentModelPath: string): Promise<ModelOption[]> {
+export async function listAvailableModels(currentModelPath: string, dataDirectory: string): Promise<ModelOption[]> {
   const models: ModelOption[] = [];
 
   // Add remote GGUF models from whisper.cpp
   for (const m of WHISPER_CPP_MODELS) {
-    const localPath = path.join(os.homedir(), ".cache", "universal-dictation", "models", `ggml-${m.variant}.bin`);
+    const localPath = path.join(dataDirectory, "models", `ggml-${m.variant}.bin`);
     const installed = fs.existsSync(localPath);
     models.push({
       id: m.id,
@@ -396,7 +396,7 @@ export function activate(ctx: PluginBackendContext): () => void {
     }),
     ctx.handle("list-models", async () => {
       assertActive();
-      return { models: await listAvailableModels(settings.modelPath) };
+      return { models: await listAvailableModels(settings.modelPath, ctx.dataDirectory) };
     }),
     ctx.handle("set-settings", async (input: unknown) => {
       assertActive();
