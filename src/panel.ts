@@ -129,14 +129,15 @@ export function mountInstallation(
     } else if (!ready) {
       if (install.phase === "error") {
         card.dataset.tone = "error";
-        card.append(node("div", "gigaam-state", "Model not found"), node("p", "", install.error ?? "The GigaAM model directory does not exist."));
+        card.append(node("div", "gigaam-state", "Model not found"), node("p", "", install.error ?? "The model directory does not exist."));
       } else {
         card.append(node("div", "gigaam-state", "Model not installed"));
       }
+      const modelPath = status.settings.modelPath || "No model selected";
       card.append(
-        node("p", "", `On-device dictation transcribes speech locally using MLX or GGUF models. No audio leaves your device. The model must be at:`),
-        node("p", "gigaam-code", status.settings.modelPath || "~/.lmstudio/models"),
-        node("p", "gigaam-muted", "Install a model via LM Studio or place it at the path above, then click “Retry”.")
+        node("p", "", `On-device dictation transcribes speech locally using MLX or GGUF models. No audio leaves your device. The model path is:`),
+        node("p", "gigaam-code", modelPath),
+        node("p", "gigaam-muted", "No model selected. Choose a model from the Settings → Model dropdown, or download one from the list.")
       );
       const actions = node("div", "gigaam-actions");
       card.append(actions);
