@@ -198,6 +198,15 @@ export function mountInstallation(
       card.append(actions);
       button(actions, "Restart engine", () => act("restart-engine"), "outline");
       button(actions, "Download model", () => handleDownloadModel(status.settings.modelSize), "outline");
+      // Select model button - allows changing to a different model
+      const selectModelSlot = node("span");
+      actions.append(selectModelSlot);
+      widgets.push(ctx.ui.mountButton(selectModelSlot, {
+        label: "Select model…",
+        variant: "secondary",
+        size: "sm",
+        onClick: () => openModelSelectorDialog(ctx, store, signal),
+      }, { signal }));
     }
     if (wasReady === false && ready) options.onReady?.();
     wasReady = ready;
@@ -408,7 +417,81 @@ export async function openModelSelectorDialog(
   });
 }
 
-function settingsRows(status: Status, change: (patch: SettingsPatch) => Promise<void>): PluginSettingsSchema["rows"] {
+/** Open a dialog to enter a custom model path or URL. */
+async function openCustomModelDialog(
+  ctx: PluginFrontendContext,
+  store: StatusStore,
+  signal: AbortSignal,
+): Promise<void> {
+  const controller = new AbortController();
+  const scope = AbortSignal.any([signal, controller.signal]);
+
+  return new Promise((resolve) => {
+    const dialog = ctx.ui.openDialog(
+      {
+        title: "Custom model path or URL",
+        content(container: HTMLElement, mountSignal: AbortSignal) {
+          const panel = node("div", "gigaam-panel gigaam-dialog");
+          panel.append(node("h2", "", "Custom model path or URL"));
+          container.append(panel);
+
+          panel.append(
+            node("p", "gigaam-muted", "Enter a local filesystem path (e.g., ~/.lmstudio/models/org/model) or a direct download URL to a .gguf/.bin file or MLX model directory.")
+          );
+
+          const input = node("input", "gigaam-custom-path") as HTMLInputElement;
+          input.type = "text";
+          input.placeholder = "/path/to/model or https://example.com/model.gguf";
+          input.style.width = "100%";
+          input.style.marginTop = "8px";
+          input.style.marginBottom = "12px";
+          panel.append(input);
+
+          const actions = node("div", "gigaam-actions");
+          panel.append(actions);
+
+          const cancelBtn = node("span");
+          actions.append(cancelBtn);
+          ctx.ui.mountButton(cancelBtn, { label: "Cancel", variant: "ghost", size: "sm", onClick: () => { controller.abort(); resolve(); } }, { signal: mountSignal });
+
+          const confirmBtn = node("span");
+          actions.append(confirmBtn);
+          ctx.ui.mountButton(confirmBtn, {
+            label: "Use this model",
+            variant: "default",
+            size: "sm",
+            onClick: async () => {
+              const value = input.value.trim();
+              if (!value) return;
+              controller.abort();
+              await ctx.call<Status>("set-settings", { modelPath: value });
+              store.refresh();
+              resolve();
+            },
+          }, { signal: mountSignal });
+
+          return () => { panel.remove(); };
+        },
+        onClose: () => controller.abort(),
+      },
+      { signal: scope }
+    );
+
+    scope.addEventListener("abort", () => {
+      dialog.dispose();
+      resolve();
+    }, { once: true });
+  });
+}
+
+function settingsRows(
+  status: Status,
+  change: (patch: SettingsPatch) => Promise<void>,
+  modelOptions: ModelOption[] = [],
+  ctx?: PluginFrontendContext,
+  store?: StatusStore,
+  signal?: AbortSignal,
+): PluginSettingsSchema["rows"] {
   const settings: Settings = status.settings;
   return [
     {
@@ -486,12 +569,19 @@ function settingsRows(status: Status, change: (patch: SettingsPatch) => Promise<
     },
     {
       key: "modelPath",
-      type: "text",
-      label: "Model path",
+      type: "dropdown",
+      label: "Model",
       value: settings.modelPath || "",
-      description: "Path to the GigaAM MLX model directory (config.json, tokenizer.model, weights.safetensors).",
-      validate: (value: string) => (value.length > 4096 || /[\0\r\n]/.test(value) ? "Enter a single path." : undefined),
-      onChange: (modelPath: string) => change({ modelPath }),
+      description: "Select a model for on-device dictation. Choose “Custom…” to enter a path or URL manually.",
+      options: modelOptions.map((m) => ({ value: m.path, label: m.label })).concat([{ value: "__custom__", label: "➕ Custom model path or URL…" }]),
+      onChange: async (modelPath: string) => {
+        if (modelPath === "__custom__") {
+          await openCustomModelDialog(ctx!, store!, signal!);
+          store!.refresh();
+        } else {
+          change({ modelPath });
+        }
+      },
     },
     {
       key: "pythonPath",
@@ -515,14 +605,28 @@ export function mountSettings(container: HTMLElement, ctx: PluginFrontendContext
   const cleanupInstallation = mountInstallation(top, ctx, store, signal);
 
   let rows: PluginWidgetHandle<PluginSettingsSchema> | undefined;
+  let modelOptions: ModelOption[] = [];
+
   const change = async (patch: SettingsPatch) => {
     store.publish(await ctx.call<Status>("set-settings", patch));
   };
+
   const apply = (status: Status) => {
-    const schema = { rows: settingsRows(status, change) };
+    const schema = { rows: settingsRows(status, change, modelOptions, ctx, store, signal) };
     if (rows) rows.update(schema);
     else rows = ctx.ui.mountSettingsRows(rowsSlot, schema, { signal });
   };
+
+  // Fetch available models once
+  ctx.call<{ models: ModelOption[] }>("list-models").then((result) => {
+    modelOptions = result.models;
+    // Re-apply to update the model dropdown
+    const current = store.current();
+    if (current) apply(current);
+  }).catch((error) => {
+    console.error("[Universal Dictation] Failed to fetch models:", error);
+  });
+
   let last = "";
   const unsubscribe = store.subscribe((status) => {
     const shape = JSON.stringify([status.settings, status.engine]);

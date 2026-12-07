@@ -12,6 +12,7 @@ import {
   parseSettingsPatch,
   sessionLanguage,
   type InstallProgress,
+  type ModelOption,
   type Settings,
   type Status,
 } from "./contract.ts";
@@ -36,6 +37,96 @@ export function dependenciesFor(modelPath: string): string[] {
     "pywhispercpp",
     "numpy",
   ];
+}
+
+/** Known GGUF models from ggerganov/whisper.cpp on Hugging Face. */
+const WHISPER_CPP_MODELS: readonly { id: string; label: string; variant: string; sizeBytes: number; url: string }[] = [
+  { id: "whisper-cpp-tiny", label: "Whisper Tiny (GGUF, ~75 MB)", variant: "tiny", sizeBytes: 75 * 1024 * 1024, url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.bin" },
+  { id: "whisper-cpp-small", label: "Whisper Small (GGUF, ~244 MB)", variant: "small", sizeBytes: 244 * 1024 * 1024, url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.bin" },
+  { id: "whisper-cpp-medium", label: "Whisper Medium (GGUF, ~769 MB)", variant: "medium", sizeBytes: 769 * 1024 * 1024, url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-medium.bin" },
+  { id: "whisper-cpp-large-v3", label: "Whisper Large-v3 (GGUF, ~1.5 GB)", variant: "large-v3", sizeBytes: 1550 * 1024 * 1024, url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3.bin" },
+] as const;
+
+/** Scan ~/.lmstudio/models for local MLX models. */
+function scanLocalMlxModels(): ModelOption[] {
+  const models: ModelOption[] = [];
+  const lmstudioRoot = path.join(os.homedir(), ".lmstudio/models");
+  if (!fs.existsSync(lmstudioRoot)) return models;
+
+  try {
+    const orgs = fs.readdirSync(lmstudioRoot, { withFileTypes: true });
+    for (const org of orgs) {
+      if (!org.isDirectory()) continue;
+      const orgPath = path.join(lmstudioRoot, org.name);
+      const modelDirs = fs.readdirSync(orgPath, { withFileTypes: true });
+      for (const modelDir of modelDirs) {
+        if (!modelDir.isDirectory()) continue;
+        const modelPath = path.join(orgPath, modelDir.name);
+        // Check for MLX model markers (config.json + weights.safetensors or model.safetensors)
+        const hasConfig = fs.existsSync(path.join(modelPath, "config.json"));
+        const hasWeights = fs.existsSync(path.join(modelPath, "weights.safetensors")) || fs.existsSync(path.join(modelPath, "model.safetensors"));
+        if (!hasConfig || !hasWeights) continue;
+
+        // Determine backend from model name/path
+        const lowerName = modelDir.name.toLowerCase();
+        let backend: ModelOption["backend"] = "whisper-mlx";
+        if (lowerName.includes("gigaam")) backend = "gigaam";
+        else if (lowerName.includes("whisper")) backend = "whisper-mlx";
+
+        // Try to get size
+        let sizeBytes: number | undefined;
+        try {
+          const stats = fs.statSync(path.join(modelPath, hasWeights ? (fs.existsSync(path.join(modelPath, "weights.safetensors")) ? "weights.safetensors" : "model.safetensors") : "config.json"));
+          sizeBytes = stats.size;
+        } catch {}
+
+        models.push({
+          id: `local-${org.name}-${modelDir.name}`,
+          label: `${org.name}/${modelDir.name} (MLX, local)`,
+          path: modelPath,
+          backend,
+          variant: undefined,
+          sizeBytes,
+          installed: true,
+          source: "local",
+        });
+      }
+    }
+  } catch (error) {
+    console.error("[Universal Dictation] Failed to scan local MLX models:", error);
+  }
+  return models;
+}
+
+/** Get all available models (remote GGUF + local MLX). */
+export async function listAvailableModels(currentModelPath: string): Promise<ModelOption[]> {
+  const models: ModelOption[] = [];
+
+  // Add remote GGUF models from whisper.cpp
+  for (const m of WHISPER_CPP_MODELS) {
+    const localPath = path.join(os.homedir(), ".cache", "universal-dictation", "models", `ggml-${m.variant}.bin`);
+    const installed = fs.existsSync(localPath);
+    models.push({
+      id: m.id,
+      label: m.label + (installed ? " ✓" : ""),
+      path: localPath,
+      backend: "whisper-cpp",
+      variant: m.variant,
+      sizeBytes: m.sizeBytes,
+      installed,
+      source: "remote",
+    });
+  }
+
+  // Add local MLX models
+  const localModels = scanLocalMlxModels();
+  for (const m of localModels) {
+    // Mark as installed if it matches current modelPath
+    const isCurrent = m.path === currentModelPath || currentModelPath.startsWith(m.path);
+    models.push({ ...m, installed: isCurrent || m.installed, label: m.label + (isCurrent ? " ✓" : "") });
+  }
+
+  return models;
 }
 
 export function activate(ctx: PluginBackendContext): () => void {
@@ -301,6 +392,10 @@ export function activate(ctx: PluginBackendContext): () => void {
     ctx.handle("status", () => {
       assertActive();
       return status();
+    }),
+    ctx.handle("list-models", async () => {
+      assertActive();
+      return { models: await listAvailableModels(settings.modelPath) };
     }),
     ctx.handle("set-settings", async (input: unknown) => {
       assertActive();

@@ -166,6 +166,26 @@ export interface ModelConfig {
   variant?: string;
 }
 
+/** Model entry for the model selector UI. */
+export interface ModelOption {
+  /** Unique identifier for this model. */
+  id: string;
+  /** Human-readable label. */
+  label: string;
+  /** Path to the model (file or directory). */
+  path: string;
+  /** Backend type this model works with. */
+  backend: "whisper-cpp" | "whisper-mlx" | "gigaam";
+  /** Model variant/size (e.g., "large-v3", "tiny"). */
+  variant?: string;
+  /** Approximate size in bytes. */
+  sizeBytes?: number;
+  /** Whether this model is already downloaded/installed locally. */
+  installed: boolean;
+  /** Source of this model. */
+  source: "remote" | "local";
+}
+
 /* ----------------------------------------------------------------------------
  * Settings
  * -------------------------------------------------------------------------- */
