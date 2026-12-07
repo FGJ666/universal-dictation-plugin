@@ -271,8 +271,13 @@ class GGUFBackend:
             log.error(f"Audio processing error: {e}\n{traceback.format_exc()}")
             return {"type": "session-error", "session": session, "message": str(e)}
 
-    def finish_session(self, session: str) -> dict:
-        """Finish session and return final transcript."""
+    def finish_session(self, session: str, emit=None) -> dict:
+        """Finish session and return final transcript.
+
+        ``emit`` is accepted for interface parity with the MLX backend, which
+        may send held-back words as a ``text`` reply before ``done``; the
+        whisper.cpp stream has no held-back word, so it is unused here.
+        """
         if self.stream is None or self.current_session != session:
             return {"type": "session-error", "session": session or "", "message": "no active session"}
 

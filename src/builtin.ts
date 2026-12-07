@@ -271,12 +271,37 @@ export class LocalDictationSocket extends EventTarget {
 
   private apply(update: SessionUpdate): void {
     if (update.text) {
-      this.transcript += update.text;
-      this.have = update.length;
+      this.adopt(update);
       if (!this.done) this.deliver(false);
     }
     if (update.state === "ended" && !this.finishing && !this.done) {
       this.end(update.reason === "limit" ? "Dictation stopped after 20 minutes." : update.error ?? "Dictation stopped.", update.reason === "limit" ? "info" : "error");
+    }
+  }
+
+  /** Take the engine's reply as authoritative: our transcript is everything
+   * before this delta (its length minus the delta) plus the delta itself.
+   * Resyncing this way can never duplicate or drop text when a finish-time
+   * pull and the finish reply overlap. */
+  private adopt(update: SessionUpdate): void {
+    if (!update.text) return;
+    const keep = Math.max(0, update.length - update.text.length);
+    this.transcript = this.transcript.slice(0, keep) + update.text;
+    this.have = update.length;
+  }
+
+  /** Ask once more for words the engine recognised while the finish was
+   * pending. The engine sends those as a `text` reply before the slower final
+   * decode, so one pull after the wait puts them in the transcript before the
+   * socket closes — they reach the input instead of the late-words notice. */
+  private async pull(): Promise<void> {
+    const session = this.session;
+    if (!session) return;
+    try {
+      const update = await this.host.call<SessionUpdate>("session-push", { session, audio: "", have: this.have });
+      if (!this.done) this.adopt(update);
+    } catch {
+      /* the session already ended; the finish reply carries the rest */
     }
   }
 
@@ -309,8 +334,7 @@ export class LocalDictationSocket extends EventTarget {
         have: this.have,
       });
       if (update.text) {
-        this.transcript += update.text;
-        this.have = update.length;
+        this.adopt(update);
       }
       if (update.reason === "error" || update.reason === "too-slow") failure = update.error ?? "Dictation stopped.";
     })().catch((error) => {
@@ -321,6 +345,10 @@ export class LocalDictationSocket extends EventTarget {
       new Promise<false>((resolve) => setTimeout(() => resolve(false), STOP_GRACE_MS)),
     ]);
     if (this.done) return; // cancelled while flushing
+    // Pull whatever the engine already recognised while the final decode was
+    // running, so those words are in the transcript before the socket closes.
+    await this.pull();
+    if (this.done) return;
     this.deliver(true);
     const sent = this.delivered;
     this.finalize(1000, true);

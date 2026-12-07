@@ -61,6 +61,10 @@ class MockStream:
         else:
             return result or "test transcription"
 
+    def release(self) -> str:
+        """Nothing is held back in the mock stream."""
+        return ""
+
 
 class MLXBackend:
     """MLX backend supporting GigaAM and Whisper models."""
@@ -295,12 +299,25 @@ class MLXBackend:
             log.error(f"Audio processing error: {e}\n{traceback.format_exc()}")
             return {"type": "session-error", "session": session, "message": str(e)}
 
-    def finish_session(self, session: str) -> dict:
-        """Finish session and return final transcript."""
+    def finish_session(self, session: str, emit=None) -> dict:
+        """Finish session and return final transcript.
+
+        ``emit``, when given, is called with any reply that must reach the
+        client before ``done``. The words already recognised but held back are
+        emitted as a ``text`` reply first, so a client whose stop grace is about
+        to expire still receives them; the final decode then only contributes
+        words it newly finds.
+        """
         if self.stream is None or self.current_session != session:
             return {"type": "session-error", "session": session or "", "message": "no active session"}
 
         try:
+            # Only the Whisper stream holds a word back; GigaAM streams have no
+            # such method and need no early text.
+            release = getattr(self.stream, "release", None)
+            held = release() if callable(release) else ""
+            if held and emit is not None:
+                emit({"type": "text", "session": session, "text": held, "processed": self.session_processed_samples})
             final_text = self.stream.flush()
             processed = self.session_processed_samples
             log.info(f"Session {session} finished: {final_text}")
@@ -403,6 +420,10 @@ class WhisperStream:
       * hand back only the words past a monotonic word cursor (never characters,
         so a re-punctuated prefix can never glue two words together), holding the
         last word back until the next decode confirms it.
+
+    Stopping has its own path: ``release`` hands over the held-back words at once
+    (no decode) and the final ``flush`` only decodes audio that arrived after the
+    last decode, so the stop reply answers well inside LearnHarness's 2.6 s grace.
     """
 
     SAMPLE_RATE = 16000
@@ -451,10 +472,28 @@ class WhisperStream:
         """Decode the remaining audio, commit it, and return the last words."""
         return self._decode_window(final=True)
 
+    def release(self) -> str:
+        """Return the words already recognised but held back, without decoding.
+
+        ``_emit`` holds the newest word until a later decode confirms its
+        punctuation. When the caller is about to stop, those words are safe to
+        hand over at once: the final decode can then only add words after them.
+        This lets a client whose stop grace is about to expire put the words it
+        already has into the input before the slower final decode finishes.
+        """
+        return self._emit(final=True)
+
     def _decode_window(self, final: bool) -> str:
         """Decode buffer[window_start:] and return only the words not sent yet."""
         window = self.buffer[self.window_start:]
-        if len(window) > 0:
+        # Re-running mlx-whisper costs the same whether or not the window grew:
+        # it always processes a zero-padded 30 s window (~1-2 s here). If no new
+        # audio has arrived since the last decode, the words we already hold for
+        # this window are exactly what a re-decode would return, so skip it. On
+        # the final flush this is the difference between answering inside
+        # LearnHarness's stop grace and being reported as words recognised too
+        # late; during a partial the guard never fires (the interval was met).
+        if len(window) > 0 and len(self.buffer) != self.last_transcribe_samples:
             try:
                 import mlx_whisper
                 kwargs: dict = {"fp16": True}

@@ -225,7 +225,15 @@ class DictationServer:
         if backend is None:
             return {"type": "session-error", "session": session or "", "message": "model not loaded"}
 
-        return backend.finish_session(session)
+        # The MLX backend may send the words it has already recognised as a
+        # `text` reply before its slower final decode completes, so a client
+        # whose stop grace is about to expire can still put them into the input.
+        return backend.finish_session(session, emit=self.emit_reply)
+
+    def emit_reply(self, reply: dict) -> None:
+        """Write one reply to stdout immediately (used for text sent before done)."""
+        sys.stdout.write(json.dumps(reply) + "\n")
+        sys.stdout.flush()
 
     def handle_cancel(self, msg: dict) -> dict:
         """Cancel session."""
