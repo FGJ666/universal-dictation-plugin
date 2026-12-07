@@ -18,7 +18,7 @@ Language detection is on by default. You can also pick a specific language if au
 The repo ships a prebuilt `dist/`, so you can install without Node or npm. Clone it, then copy `dist/` into your LearnHarness plugins directory as `universal-dictation/dist/`:
 
 ```bash
-git clone <this repo>
+git clone https://github.com/FGJ666/universal-dictation-plugin.git
 cp -r universal-dictation-plugin/dist "<plugins-dir>/universal-dictation/dist"
 ```
 
@@ -121,7 +121,7 @@ MIT
 
 В репозитории уже лежит готовый `dist/`, поэтому ставить можно без Node и npm. Склонируйте репозиторий и скопируйте `dist/` в папку плагинов LearnHarness как `universal-dictation/dist/`:
 ```bash
-git clone <этот репозиторий>
+git clone https://github.com/FGJ666/universal-dictation-plugin.git
 cp -r universal-dictation-plugin/dist "<папка-плагинов>/universal-dictation/dist"
 ```
 
