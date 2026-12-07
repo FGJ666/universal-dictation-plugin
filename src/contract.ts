@@ -363,6 +363,8 @@ export interface Status {
     loadMs?: number;
   };
   sessionActive: boolean;
+  /** Plugin data directory (for frontend to check plugin-managed model paths). */
+  dataDirectory: string;
 }
 
 export type SessionState = "loading" | "listening" | "ended";
