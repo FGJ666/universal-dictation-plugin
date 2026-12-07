@@ -1,9 +1,31 @@
 {
   "name": "universal-dictation-plugin",
   "version": "0.1.0",
-  "description": "Universal on-device dictation for LearnHarness — MLX (GigaAM) + GGUF (Whisper)",
+  "description": "Universal on-device dictation for LearnHarness — MLX (GigaAM, Whisper MLX) and GGUF (whisper.cpp) models with automatic format detection.",
   "type": "module",
   "private": true,
+  "license": "AGPL-3.0-or-later",
+  "author": "FGJ666",
+  "homepage": "https://github.com/FGJ666/universal-dictation-plugin#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/FGJ666/universal-dictation-plugin.git"
+  },
+  "bugs": {
+    "url": "https://github.com/FGJ666/universal-dictation-plugin/issues"
+  },
+  "keywords": [
+    "learnharness",
+    "learnharness-plugin",
+    "dictation",
+    "speech-to-text",
+    "whisper",
+    "gguf",
+    "mlx",
+    "gigaam",
+    "on-device",
+    "transcription"
+  ],
   "scripts": {
     "build": "node scripts/build.mjs",
     "typecheck": "tsc --noEmit",

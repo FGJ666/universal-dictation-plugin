@@ -98,7 +98,7 @@ Enable the plugin, choose a model in Settings → Model, and press Dictate. Text
 
 ## License
 
-MIT
+GNU Affero General Public License v3.0 or later — see [LICENSE](LICENSE).
 
 ---
 
@@ -200,4 +200,4 @@ node universal-dictation-plugin/scripts/install-plugin-local.mjs "<папка-п
 
 ## Лицензия
 
-MIT
+GNU Affero General Public License v3.0 или новее — см. [LICENSE](LICENSE).

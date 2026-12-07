@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   build-and-release:
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
@@ -20,26 +20,24 @@ jobs:
           node-version: '20'
           cache: 'npm'
 
-      - name: Setup Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.13'
+      - name: Install dependencies
+        run: npm ci
 
-      - name: Install uv
-        run: curl -LsSf https://astral.sh/uv/install.sh | sh
-        # uv в PATH через ~/.local/bin
-
-      - name: Install deps & build
+      - name: Typecheck and test
         run: |
-          npm ci
-          npm run build
+          npm run typecheck
+          npm test
+
+      - name: Build plugin
+        run: npm run build
 
       - name: Package dist
         run: |
           cd dist
-          zip -r ../universal-dictation-dist.zip .
+          zip -r ../universal-dictation-dist.zip . -x '**/__pycache__/*' '**/*.pyc'
+          cd ..
 
-      - name: Create Release
+      - name: Create release
         uses: softprops/action-gh-release@v2
         with:
           files: universal-dictation-dist.zip
