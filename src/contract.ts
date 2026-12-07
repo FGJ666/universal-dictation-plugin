@@ -302,7 +302,8 @@ export function parseSettingsPatch(value: unknown): SettingsPatch {
         patch.pythonPath = entry.trim();
         break;
       default:
-        throw new Error(`Unknown setting: ${key}`);
+        // Ignore unknown fields (e.g., removed settings like modelSize) for backward compatibility
+        break;
     }
   }
   return patch;
