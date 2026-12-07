@@ -84,6 +84,28 @@ export function mountInstallation(
     }
   };
 
+  /** Normalize a path (resolve . and .., remove duplicate slashes). */
+  const normalizePath = (p: string): string => {
+    const parts = p.split("/").filter((part) => part !== "" && part !== ".");
+    const resolved: string[] = [];
+    for (const part of parts) {
+      if (part === "..") {
+        resolved.pop();
+      } else {
+        resolved.push(part);
+      }
+    }
+    return "/" + resolved.join("/");
+  };
+
+  /** Check if a model path is in the plugin-managed models directory. */
+  const isPluginManagedModel = (modelPath: string, dataDirectory: string): boolean => {
+    const modelsDir = dataDirectory.replace(/\/+$/, "") + "/models";
+    const resolvedModelPath = normalizePath(modelPath);
+    const resolvedModelsDir = normalizePath(modelsDir);
+    return resolvedModelPath.startsWith(resolvedModelsDir + "/") || resolvedModelPath === resolvedModelsDir;
+  };
+
   const button = (parent: HTMLElement, label: string, onClick: () => void | Promise<void>, variant: "default" | "outline" | "destructive" = "outline") => {
     const slot = node("span");
     parent.append(slot);
@@ -127,23 +149,34 @@ export function mountInstallation(
       render(status);
       return;
     } else if (!ready) {
-      if (install.phase === "error") {
-        card.dataset.tone = "error";
-        card.append(node("div", "gigaam-state", "Model not found"), node("p", "", install.error ?? "The model directory does not exist."));
+      const modelPath = status.settings.modelPath;
+      if (modelPath) {
+        // Model path is set but model not installed
+        if (install.phase === "error") {
+          card.dataset.tone = "error";
+          card.append(node("div", "gigaam-state", "Model not found at configured path"), node("p", "", install.error ?? "The model directory does not exist."));
+        } else {
+          card.append(node("div", "gigaam-state", "Model not found at configured path"));
+        }
+        card.append(
+          node("p", "", "The configured model path does not exist on disk:"),
+          node("p", "gigaam-code", modelPath),
+          node("p", "gigaam-muted", "Choose a different model from the Settings → Model dropdown, or download one from the list.")
+        );
       } else {
-        card.append(node("div", "gigaam-state", "Model not installed"));
+        // No model path selected
+        card.append(node("div", "gigaam-state", "No model selected"));
+        card.append(
+          node("p", "", "On-device dictation transcribes speech locally using MLX or GGUF models. No audio leaves your device."),
+          node("p", "gigaam-muted", "Choose a model from the Settings → Model dropdown, or download one from the list.")
+        );
       }
-      const modelPath = status.settings.modelPath || "No model selected";
-      card.append(
-        node("p", "", `On-device dictation transcribes speech locally using MLX or GGUF models. No audio leaves your device. The model path is:`),
-        node("p", "gigaam-code", modelPath),
-        node("p", "gigaam-muted", "No model selected. Choose a model from the Settings → Model dropdown, or download one from the list.")
-      );
       const actions = node("div", "gigaam-actions");
       card.append(actions);
       button(actions, "Retry", () => act("warm"), "default");
     } else {
       const engine = status.engine;
+      const modelName = status.settings.modelPath.split("/").pop() || "on-device model";
       const line =
         engine.state === "ready"
           ? `Model loaded (took ${engine.loadMs !== undefined ? (engine.loadMs / 1000).toFixed(1) : "?"} s).`
@@ -156,7 +189,7 @@ export function mountInstallation(
       card.append(
         node("div", "gigaam-state", engine.state === "error" ? "Speech engine problem" : "Ready — dictation is transcribed on this computer"),
         node("p", engine.state === "error" ? "" : "gigaam-muted", line),
-        node("p", "gigaam-muted", `Model: ${status.settings.modelPath.split("/").pop() || "on-device model"}, ${status.settings.futureContextMs} ms future context, ${PRECISION_LABELS[status.settings.precision]}.`),
+        node("p", "gigaam-muted", `Model: ${modelName}, ${status.settings.futureContextMs} ms future context, ${PRECISION_LABELS[status.settings.precision]}.`),
         node("p", "gigaam-muted", status.settings.replaceBuiltIn
           ? "LearnHarness's Dictate button uses it. No Deepgram key is needed."
           : 'LearnHarness\'s Dictate button is using Deepgram. Turn on "Replace built-in dictation" below to use on-device dictation instead.')
@@ -164,6 +197,22 @@ export function mountInstallation(
       const actions = node("div", "gigaam-actions");
       card.append(actions);
       button(actions, "Restart engine", () => act("restart-engine"), "outline");
+
+      // Delete model button (only for plugin-managed models)
+      const isManaged = isPluginManagedModel(status.settings.modelPath, status.dataDirectory);
+      if (isManaged) {
+        button(actions, "Delete model", async () => {
+          const confirmed = window.confirm(`Delete ${modelName}? This cannot be undone.`);
+          if (!confirmed) return;
+          try {
+            showToast(card, `Deleting ${modelName}…`, "info");
+            await act("delete-model", { modelPath: status.settings.modelPath });
+            showToast(card, `Model "${modelName}" deleted`, "success");
+          } catch (error) {
+            showToast(card, `Delete failed: ${error instanceof Error ? error.message : String(error)}`, "error");
+          }
+        }, "destructive");
+      }
     }
     if (wasReady === false && ready) options.onReady?.();
     wasReady = ready;

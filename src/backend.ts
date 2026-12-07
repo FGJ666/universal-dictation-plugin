@@ -39,6 +39,24 @@ export function dependenciesFor(modelPath: string): string[] {
   ];
 }
 
+/** Check if a path is a valid model (MLX directory or GGUF file). */
+export function isValidModel(modelPath: string): boolean {
+  if (!fs.existsSync(modelPath)) return false;
+
+  const stat = fs.statSync(modelPath);
+  if (stat.isDirectory()) {
+    // MLX model: directory with config.json + (weights.safetensors OR model.safetensors)
+    const hasConfig = fs.existsSync(path.join(modelPath, "config.json"));
+    const hasWeights = fs.existsSync(path.join(modelPath, "weights.safetensors")) || fs.existsSync(path.join(modelPath, "model.safetensors"));
+    return hasConfig && hasWeights;
+  } else if (stat.isFile()) {
+    // GGUF model: .bin or .gguf file
+    const lower = modelPath.toLowerCase();
+    return lower.endsWith(".bin") || lower.endsWith(".gguf");
+  }
+  return false;
+}
+
 /** Known GGUF models from ggerganov/whisper.cpp on Hugging Face. */
 const WHISPER_CPP_MODELS: readonly { id: string; label: string; variant: string; sizeBytes: number; url: string }[] = [
   { id: "whisper-cpp-tiny", label: "Whisper Tiny (GGUF, ~75 MB)", variant: "tiny", sizeBytes: 75 * 1024 * 1024, url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.bin" },
@@ -362,7 +380,7 @@ export function activate(ctx: PluginBackendContext): () => void {
   });
 
   function status(): Status {
-    const modelExists = fs.existsSync(settings.modelPath);
+    const modelExists = isValidModel(settings.modelPath);
     return {
       settings: { ...settings },
       platform: { key: platformKey, supported: process.platform === "darwin" || process.platform === "linux" },
@@ -374,6 +392,7 @@ export function activate(ctx: PluginBackendContext): () => void {
         loadMs: engineLoadMs,
       },
       sessionActive: sessions.active,
+      dataDirectory: ctx.dataDirectory,
     };
   }
 
@@ -419,7 +438,7 @@ export function activate(ctx: PluginBackendContext): () => void {
     }),
     ctx.handle("warm", () => {
       assertActive();
-      if (settings.modelPath && fs.existsSync(settings.modelPath)) {
+      if (settings.modelPath && isValidModel(settings.modelPath)) {
         void startEngine().catch(() => undefined);
       }
       return status();
@@ -456,6 +475,36 @@ export function activate(ctx: PluginBackendContext): () => void {
       changed();
       return status();
     }),
+    ctx.handle("delete-model", async (input: unknown) => {
+      assertActive();
+      const { modelPath } = input as { modelPath?: string };
+      // Use current modelPath if not provided
+      const targetPath = modelPath ?? settings.modelPath;
+      if (!targetPath) {
+        throw new Error("Missing modelPath");
+      }
+      const resolvedModelPath = path.resolve(targetPath);
+      const resolvedModelsDir = path.resolve(path.join(ctx.dataDirectory, "models"));
+      // Allow deletion of models in plugin-managed GGUF directory OR MLX models (directories with config.json)
+      const isPluginGguf = resolvedModelPath.startsWith(resolvedModelsDir + path.sep) && (targetPath.toLowerCase().endsWith(".bin") || targetPath.toLowerCase().endsWith(".gguf"));
+      const isMlxDirectory = fs.existsSync(resolvedModelPath) && fs.statSync(resolvedModelPath).isDirectory() && fs.existsSync(path.join(resolvedModelPath, "config.json"));
+      if (!isPluginGguf && !isMlxDirectory) {
+        throw new Error("Cannot delete model: only plugin-managed GGUF models or valid MLX model directories can be deleted");
+      }
+      if (!fs.existsSync(resolvedModelPath)) {
+        throw new Error("Model file not found");
+      }
+      // Delete: file for GGUF, directory (recursive) for MLX
+      const isDirectory = fs.statSync(resolvedModelPath).isDirectory();
+      fs.rmSync(resolvedModelPath, { force: true, recursive: isDirectory });
+      // If the deleted model was the current one, clear modelPath
+      if (settings.modelPath === targetPath) {
+        settings = { ...settings, modelPath: "" };
+        await save(settings);
+      }
+      changed();
+      return status();
+    }),
     ctx.handle("session-start", (input: unknown) => {
       assertActive();
       if (!isRecord(input)) throw new Error("Invalid request.");
@@ -479,7 +528,7 @@ export function activate(ctx: PluginBackendContext): () => void {
   ];
 
   // Auto-start if preload
-  if (settings.preload && settings.modelPath && fs.existsSync(settings.modelPath)) {
+  if (settings.preload && settings.modelPath && isValidModel(settings.modelPath)) {
     void startEngine().catch(() => undefined);
   }
 
