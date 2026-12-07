@@ -25,6 +25,11 @@ from typing import Optional
 
 import numpy as np
 
+try:
+    from .transcript_cleanup import clean_transcript
+except ImportError:  # pragma: no cover - direct script execution
+    from transcript_cleanup import clean_transcript
+
 # Test mode: simulate model without whisper.cpp
 TEST_MODE = os.environ.get("DICTATION_TEST_MODE") == "1" or os.environ.get("GGUF_TEST_MODE") == "1"
 
@@ -250,7 +255,10 @@ class GGUFBackend:
         audio_float = pcm16.astype(np.float32) / 32768.0
 
         try:
-            text = self.stream.transcribe_partial(audio_float)
+            raw_text = self.stream.transcribe_partial(audio_float)
+            # Strip hallucinated non-speech markers before they reach the client;
+            # a marker-only chunk becomes an empty text delta.
+            text = clean_transcript(raw_text)
             processed = len(pcm16)
             self.session_processed_samples += processed
 
@@ -269,7 +277,7 @@ class GGUFBackend:
             return {"type": "session-error", "session": session or "", "message": "no active session"}
 
         try:
-            final_text = self.stream.flush()
+            final_text = clean_transcript(self.stream.flush())
             processed = self.session_processed_samples
             log.info(f"Session {session} finished: {final_text}")
 
@@ -292,7 +300,7 @@ class GGUFBackend:
             return {"type": "session-error", "session": session or "", "message": "no active session"}
 
         try:
-            final_text = self.stream.flush()
+            final_text = clean_transcript(self.stream.flush())
             processed = self.session_processed_samples
             log.info(f"Session {session} cancelled: {final_text}")
 
