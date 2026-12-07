@@ -5,7 +5,7 @@
   "version": "0.1.1",
   "minAppVersion": "0.7.0",
   "description": "On-device dictation with MLX (GigaAM, Whisper MLX) and GGUF (whisper.cpp) models. Auto-detects model format from files. Built-in model download from ggml-org/whisper.cpp. Dynamic validation, delete models from UI. Multilingual (40+ languages, auto-detect). No audio leaves your device.",
-  "author": "Community",
+  "author": "FGJ666",
   "license": "AGPL-3.0-or-later",
   "main": "main.js",
   "backend": "backend.cjs",
