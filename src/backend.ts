@@ -392,6 +392,7 @@ export function activate(ctx: PluginBackendContext): () => void {
         loadMs: engineLoadMs,
       },
       sessionActive: sessions.active,
+      dataDirectory: ctx.dataDirectory,
     };
   }
 
