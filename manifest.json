@@ -4,10 +4,33 @@
   "name": "Universal Dictation",
   "version": "0.1.0",
   "minAppVersion": "0.7.0",
-  "description": "On-device dictation with MLX (GigaAM, Whisper MLX) and GGUF (whisper.cpp) models. Auto-detects format. Multilingual.",
+  "description": "On-device dictation with MLX (GigaAM, Whisper MLX) and GGUF (whisper.cpp) models. Auto-detects model format from files. Built-in model download from ggml-org/whisper.cpp. Dynamic validation, delete models from UI. Multilingual (40+ languages, auto-detect). No audio leaves your device.",
   "author": "Community",
   "license": "MIT",
   "main": "main.js",
   "backend": "backend.cjs",
-  "styles": "styles.css"
+  "styles": "styles.css",
+  "keywords": [
+    "dictation",
+    "speech-to-text",
+    "whisper",
+    "gguf",
+    "mlx",
+    "gigaam",
+    "on-device",
+    "offline",
+    "transcription",
+    "voice-input",
+    "multilingual"
+  ],
+  "categories": [
+    "productivity",
+    "accessibility",
+    "audio"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/<your-user>/universal-dictation-plugin"
+  },
+  "homepage": "https://github.com/<your-user>/universal-dictation-plugin#readme"
 }
