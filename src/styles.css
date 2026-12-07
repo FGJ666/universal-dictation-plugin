@@ -217,3 +217,41 @@
 .gigaam-figures {
   font-size: 0.75rem;
 }
+
+/* Toast notifications */
+.gigaam-toast {
+  position: fixed;
+  bottom: 2rem;
+  right: 2rem;
+  padding: 0.75rem 1rem;
+  border-radius: 0.5rem;
+  font-size: 0.875rem;
+  font-weight: 500;
+  z-index: 2147483000;
+  opacity: 0;
+  transform: translateY(1rem);
+  transition: opacity 200ms ease, transform 200ms ease;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.2);
+  font-family: var(--font-ui, system-ui, sans-serif);
+}
+.gigaam-toast-visible {
+  opacity: 1;
+  transform: translateY(0);
+}
+.gigaam-toast-success {
+  background: var(--success, #16a34a);
+  color: white;
+}
+.gigaam-toast-error {
+  background: var(--destructive, #dc2626);
+  color: white;
+}
+.gigaam-toast-info {
+  background: var(--muted, rgba(127, 127, 127, 0.2));
+  color: var(--foreground, #111);
+}
+@media (prefers-reduced-motion: reduce) {
+  .gigaam-toast {
+    transition: none;
+  }
+}
