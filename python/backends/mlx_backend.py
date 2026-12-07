@@ -385,46 +385,69 @@ def normalize_whisper_language(language: Optional[str]) -> Optional[str]:
 
 
 class WhisperStream:
-    """Stream wrapper for mlx-whisper to simulate streaming interface.
+    """Stream wrapper for mlx-whisper to simulate a streaming interface.
 
-    Accumulates all audio from session start and transcribes incrementally
-    using initial_prompt for context. Only returns new (delta) text on each call.
+    mlx-whisper has no true streaming API: every call re-transcribes the whole
+    audio accumulated so far, so a single call costs O(buffer). To keep the total
+    work bounded we
+
+      * transcribe the first time after a short window, so words appear while the
+        user is still speaking (a 2-4 s dictation must show text before it ends);
+      * afterwards use a cadence that grows with the buffer, so re-transcribing
+        the whole buffer stays roughly linear overall instead of quadratic;
+      * hand back only the characters past a monotonic cursor, so appending
+        replies never repeat text the caller already has.
     """
 
-    # Transcribe every N seconds of NEW audio to balance latency vs accuracy
-    TRANSCRIBE_INTERVAL_SECONDS = 5.0
     SAMPLE_RATE = 16000
+    # First transcribe after ~1.2 s so the very first words show almost at once.
+    FIRST_INTERVAL_SECONDS = 1.2
+    # Steady-state cadence floor: cheap enough to run continuously.
+    MIN_INTERVAL_SECONDS = 2.5
+    # Cadence grows as this fraction of the buffer length, which keeps the cost
+    # of re-transcribing the whole buffer per second ~constant (1 / FRACTION)
+    # instead of growing without bound.
+    ADAPTIVE_FRACTION = 0.25
+    # Upper bound on the cadence, so a long session still refreshes the transcript
+    # at least this often (staleness vs. CPU trade-off).
+    MAX_INTERVAL_SECONDS = 8.0
 
     def __init__(self, model, language: str = "auto", model_path: str = ""):
         self.model = model
         self.language = normalize_whisper_language(language)
         self.model_path = model_path
         self.buffer = np.array([], dtype=np.float32)  # All accumulated audio
-        self.full_transcript = ""  # Complete transcription so far
-        self.last_transcribe_samples = 0  # Samples at last transcription
+        self.full_transcript = ""  # Latest full transcription of the buffer
+        self.sent_chars = 0  # Characters of full_transcript already handed out
+        self.last_transcribe_samples = 0  # Samples at the last transcription
+
+    def _interval_samples(self) -> int:
+        """How much NEW audio to wait for before the next transcription."""
+        if not self.full_transcript:
+            seconds = self.FIRST_INTERVAL_SECONDS  # nothing shown yet: be quick
+        else:
+            buffer_seconds = len(self.buffer) / self.SAMPLE_RATE
+            seconds = min(
+                self.MAX_INTERVAL_SECONDS,
+                max(self.MIN_INTERVAL_SECONDS, buffer_seconds * self.ADAPTIVE_FRACTION),
+            )
+        return int(seconds * self.SAMPLE_RATE)
 
     def transcribe_partial(self, audio: np.ndarray) -> str:
-        """Accumulate audio and transcribe when enough NEW audio accumulated."""
+        """Accumulate audio and transcribe once enough NEW audio has arrived."""
         self.buffer = np.concatenate([self.buffer, audio])
-        new_samples = len(audio)
-
-        # Check if enough new audio has accumulated since last transcription
-        samples_since_last = len(self.buffer) - self.last_transcribe_samples
-        min_samples = int(self.TRANSCRIBE_INTERVAL_SECONDS * self.SAMPLE_RATE)
-
-        if samples_since_last >= min_samples:
+        if len(self.buffer) - self.last_transcribe_samples >= self._interval_samples():
             return self._transcribe_buffer()
-
         return ""
 
     def flush(self) -> str:
-        """Transcribe any remaining buffer and return final delta."""
+        """Transcribe any remaining audio and return the last unsent delta."""
         if len(self.buffer) > self.last_transcribe_samples:
             return self._transcribe_buffer()
         return ""
 
     def _transcribe_buffer(self) -> str:
-        """Transcribe the full accumulated buffer with context from previous transcript."""
+        """Transcribe the whole buffer and return only the text not sent yet."""
         try:
             import mlx_whisper
             kwargs: dict = {"fp16": True}
@@ -436,19 +459,19 @@ class WhisperStream:
             result = mlx_whisper.transcribe(self.buffer, path_or_hf_repo=self.model_path, **kwargs)
             text = result.get("text", "") if isinstance(result, dict) else ""
             text = str(text).strip()
-
-            # Return only the new (delta) text
-            if text.startswith(self.full_transcript):
-                delta = text[len(self.full_transcript):].strip()
-            else:
-                # Fallback: if not a clean continuation, return all new text
-                delta = text
-            self.full_transcript = text
-            self.last_transcribe_samples = len(self.buffer)
-            return delta
         except Exception as e:
             log.error(f"Whisper transcribe error: {e}")
             return ""
+
+        # Emit only what is past the cursor. The cursor advances by exactly what
+        # we hand out (and never goes backwards), so a re-punctuated or rewritten
+        # earlier prefix is never sent twice and the final flush never repeats
+        # text that already went out as a partial.
+        delta = text[self.sent_chars:]
+        self.sent_chars += len(delta)
+        self.full_transcript = text
+        self.last_transcribe_samples = len(self.buffer)
+        return delta
 
 
 if __name__ == "__main__":
