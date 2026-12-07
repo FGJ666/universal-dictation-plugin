@@ -240,9 +240,16 @@ export class Sessions {
   private watch(): void {
     const session = this.current;
     if (!session) return;
-    const now = this.now();
-    if (now - session.seenAt > SESSION_IDLE_MS) this.cancelSession(session, "idle");
-    else if (now - session.createdAt > MAX_SESSION_MS && !session.finishing) void this.flush(session, "limit");
+    try {
+      const now = this.now();
+      if (now - session.seenAt > SESSION_IDLE_MS) this.cancelSession(session, "idle");
+      else if (now - session.createdAt > MAX_SESSION_MS && !session.finishing) void this.flush(session, "limit");
+    } catch (error) {
+      // The engine can vanish between ticks; `post` then throws synchronously.
+      // End the session with the reason and stop retrying rather than let the
+      // exception escape the interval callback (which would crash the server).
+      this.end(session, "error", error instanceof Error ? error.message : String(error));
+    }
   }
 
   private lagMs(session: Session): number {

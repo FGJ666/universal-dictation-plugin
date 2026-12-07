@@ -255,6 +255,10 @@ export function activate(ctx: PluginBackendContext): () => void {
 
     pythonExecutable = discoverPython(settings.pythonPath);
 
+    // The instance whose events these are; compared at exit time so a worker we
+    // already replaced can never touch the live engine.
+    let client: DictationClient | undefined;
+
     const events: DictationEvents = {
       onLoaded: (loadMs) => {
         engineState = "ready";
@@ -271,9 +275,15 @@ export function activate(ctx: PluginBackendContext): () => void {
         console.error("[Universal Dictation] Python process error:", err.message);
       },
       onProcessExit: (code, signal) => {
+        // A worker we already stopped/replaced is not the engine any more:
+        // ignore its exit entirely so it cannot clobber the current one.
+        if (dictationClient !== client) return;
+        // An exit we asked for (stop/restart/dispose) is not a crash.
+        if (client?.exitExpected) return;
         if (engineState !== "unloaded") {
           engineState = "error";
-          engineError = `Python process exited unexpectedly (code=${code}, signal=${signal})`;
+          const tail = client?.stderrTail ?? "";
+          engineError = `Python process exited unexpectedly (code=${code}, signal=${signal})` + (tail ? `\n${tail}` : "");
           changed();
         }
         dictationClient = undefined;
@@ -298,10 +308,11 @@ export function activate(ctx: PluginBackendContext): () => void {
       dependencies: dependenciesFor(settings.modelPath),
     };
 
-    dictationClient = new DictationClient(clientOptions, events);
+    client = new DictationClient(clientOptions, events);
+    dictationClient = client;
 
     try {
-      await dictationClient.start();
+      await client.start();
     } catch (err) {
       engineState = "error";
       engineError = err instanceof Error ? err.message : String(err);
@@ -469,9 +480,18 @@ export function activate(ctx: PluginBackendContext): () => void {
       }
       const arrayBuffer = await response.arrayBuffer();
       fs.writeFileSync(filePath, Buffer.from(arrayBuffer));
-      // Update settings to point to downloaded model
+      // Persist the new model choice only once the file is safely on disk.
       settings = { ...settings, modelPath: filePath };
       await save(settings);
+      // A running engine still holds the *previous* model in memory, so it would
+      // keep transcribing with the old model while the status card describes the
+      // new one. Restart it so the new model is actually in use. stopEngine marks
+      // the shutdown intentional, so the old worker's clean exit is expected and
+      // never reported as a crash. When no engine is running we only persist the
+      // settings — we do not spawn a worker for a model the user has not chosen.
+      if (engineState === "loading" || engineState === "ready") {
+        await restartEngine();
+      }
       changed();
       return status();
     }),
@@ -494,11 +514,16 @@ export function activate(ctx: PluginBackendContext): () => void {
       if (!fs.existsSync(resolvedModelPath)) {
         throw new Error("Model file not found");
       }
+      // If the deleted file is the one the engine is currently running on, stop
+      // the engine first: otherwise the status card would keep claiming a running
+      // engine backed by a file that no longer exists.
+      const removingCurrent = settings.modelPath !== "" && path.resolve(settings.modelPath) === resolvedModelPath;
+      if (removingCurrent) await stopEngine();
       // Delete: file for GGUF, directory (recursive) for MLX
       const isDirectory = fs.statSync(resolvedModelPath).isDirectory();
       fs.rmSync(resolvedModelPath, { force: true, recursive: isDirectory });
       // If the deleted model was the current one, clear modelPath
-      if (settings.modelPath === targetPath) {
+      if (removingCurrent) {
         settings = { ...settings, modelPath: "" };
         await save(settings);
       }
