@@ -184,6 +184,8 @@ export interface ModelOption {
   installed: boolean;
   /** Source of this model. */
   source: "remote" | "local";
+  /** Download URL for remote models (optional). */
+  downloadUrl?: string;
 }
 
 /* ----------------------------------------------------------------------------
@@ -212,8 +214,6 @@ export interface Settings {
   unloadAfterMinutes: number;
   /** Model precision. */
   precision: Precision;
-  /** Whisper model size to download (tiny | small | medium | large). */
-  modelSize: string;
 }
 
 export const DEFAULT_MODEL_PATH = (() => {
@@ -234,7 +234,6 @@ export const DEFAULT_SETTINGS: Readonly<Settings> = Object.freeze({
   preload: true,
   unloadAfterMinutes: 30,
   precision: "float16",
-  modelSize: "small",
 });
 
 export const LIMITS = {
@@ -284,11 +283,6 @@ export function parseSettingsPatch(value: unknown): SettingsPatch {
         if (!isPrecision(entry)) throw new Error("Unsupported model precision.");
         patch.precision = entry as Precision;
         break;
-      case "modelSize":
-        if (typeof entry !== "string" || !["tiny", "small", "medium", "large"].includes(entry))
-          throw new Error("Unsupported model size.");
-        patch.modelSize = entry;
-        break;
       case "unloadAfterMinutes":
         patch.unloadAfterMinutes = integerIn(entry, LIMITS.unloadAfterMinutes, "Unload delay");
         break;
@@ -308,7 +302,8 @@ export function parseSettingsPatch(value: unknown): SettingsPatch {
         patch.pythonPath = entry.trim();
         break;
       default:
-        throw new Error(`Unknown setting: ${key}`);
+        // Ignore unknown fields (e.g., removed settings like modelSize) for backward compatibility
+        break;
     }
   }
   return patch;

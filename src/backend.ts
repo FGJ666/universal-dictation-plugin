@@ -115,6 +115,7 @@ export async function listAvailableModels(currentModelPath: string): Promise<Mod
       sizeBytes: m.sizeBytes,
       installed,
       source: "remote",
+      downloadUrl: m.url,
     });
   }
 
@@ -429,22 +430,20 @@ export function activate(ctx: PluginBackendContext): () => void {
     }),
     ctx.handle("download-model", async (input: unknown) => {
       assertActive();
-      const { size } = input as { size: string };
-      if (!size || !["tiny", "small", "medium", "large"].includes(size)) {
-        throw new Error("Invalid model size");
+      const { modelId } = input as { modelId: string };
+      if (!modelId) {
+        throw new Error("Missing modelId");
       }
-      // Map model size to pywhispercpp model names (Hugging Face ggerganov/whisper.cpp)
-      const modelNameMap: Record<string, string> = {
-        tiny: "tiny",
-        small: "small",
-        medium: "medium",
-        large: "large-v3", // latest large model
-      };
-      const modelName = modelNameMap[size];
-      const url = `https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-${modelName}.bin`;
+      // Look up model in WHISPER_CPP_MODELS by modelId
+      const modelInfo = WHISPER_CPP_MODELS.find((m) => m.id === modelId);
+      if (!modelInfo) {
+        throw new Error(`Unknown model: ${modelId}`);
+      }
+      const url = modelInfo.url;
       const targetDir = path.join(ctx.dataDirectory, "models");
       fs.mkdirSync(targetDir, { recursive: true });
-      const filePath = path.join(targetDir, `ggml-${modelName}.bin`);
+      const fileName = `ggml-${modelInfo.variant}.bin`;
+      const filePath = path.join(targetDir, fileName);
       const response = await fetch(url);
       if (!response.ok) {
         throw new Error(`Failed to download model (HTTP ${response.status}): ${url}`);
