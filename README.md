@@ -15,25 +15,25 @@ Language detection is on by default. You can also pick a specific language if au
 
 ## Install
 
-The repo ships a prebuilt `dist/`, so you can install without Node or npm. Clone it, then copy `dist/` into your LearnHarness plugins directory as `universal-dictation/dist/`:
+Prebuilt `dist/` is available in **GitHub Releases** — download `universal-dictation-dist.zip` from the latest release, unzip into your LearnHarness plugins directory as `universal-dictation/dist/`:
 
+```bash
+# From a release asset (no Node/npm needed)
+unzip universal-dictation-dist.zip -d "<plugins-dir>/universal-dictation/dist"
+```
+
+Or install from source (requires Node 20+, Python 3.13+):
 ```bash
 git clone https://github.com/FGJ666/universal-dictation-plugin.git
-cp -r universal-dictation-plugin/dist "<plugins-dir>/universal-dictation/dist"
-```
-
-Or use the install script, which does the same copy safely:
-
-```bash
-node universal-dictation-plugin/scripts/install-plugin-local.mjs "<plugins-dir>"
-```
-
-If you want to build from source instead, you need Node 20+ and Python 3.13+:
-
-```bash
 cd universal-dictation-plugin
 npm install
 npm run build
+cp -r dist "<plugins-dir>/universal-dictation/dist"
+```
+
+Or use the install script:
+```bash
+node universal-dictation-plugin/scripts/install-plugin-local.mjs "<plugins-dir>"
 ```
 
 Restart LearnHarness (Cmd+Q, then open it again). Go to Settings, open Community plugins, and enable Universal Dictation.
@@ -119,22 +119,25 @@ MIT
 
 ## Установка
 
-В репозитории уже лежит готовый `dist/`, поэтому ставить можно без Node и npm. Склонируйте репозиторий и скопируйте `dist/` в папку плагинов LearnHarness как `universal-dictation/dist/`:
+Готовый `dist/` есть в **GitHub Releases** — скачайте `universal-dictation-dist.zip` из последнего релиза, распакуйте в папку плагинов LearnHarness как `universal-dictation/dist/`:
+
+```bash
+# Из ассета релиза (без Node/npm)
+unzip universal-dictation-dist.zip -d "<папка-плагинов>/universal-dictation/dist"
+```
+
+Или из исходников (нужен Node 20+, Python 3.13+):
 ```bash
 git clone https://github.com/FGJ666/universal-dictation-plugin.git
-cp -r universal-dictation-plugin/dist "<папка-плагинов>/universal-dictation/dist"
-```
-
-Или через скрипт установки — он делает то же копирование безопасно:
-```bash
-node universal-dictation-plugin/scripts/install-plugin-local.mjs "<папка-плагинов>"
-```
-
-Если хотите собрать из исходников, нужны Node 20+ и Python 3.13+:
-```bash
 cd universal-dictation-plugin
 npm install
 npm run build
+cp -r dist "<папка-плагинов>/universal-dictation/dist"
+```
+
+Или через скрипт установки:
+```bash
+node universal-dictation-plugin/scripts/install-plugin-local.mjs "<папка-плагинов>"
 ```
 
 Перезапустите LearnHarness (Cmd+Q, потом откройте снова). Зайдите в настройки, откройте Community plugins и включите Universal Dictation.

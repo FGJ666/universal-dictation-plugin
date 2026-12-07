@@ -9,7 +9,8 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:python": "cd python && python3 -m pytest tests/ -q",
-    "install:local": "node scripts/install-plugin-local.mjs"
+    "install:local": "node scripts/install-plugin-local.mjs",
+    "release:zip": "npm run build && cd dist && zip -r ../universal-dictation-dist.zip . -x \"**/__pycache__/*\" \"**/*.pyc\" && cd .. && echo 'Created universal-dictation-dist.zip'"
   },
   "devDependencies": {
     "esbuild": "^0.25.0",
