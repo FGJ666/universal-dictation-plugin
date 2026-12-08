@@ -2,7 +2,7 @@
   "apiVersion": 1,
   "id": "universal-dictation",
   "name": "Universal Dictation",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "minAppVersion": "0.7.0",
   "description": "On-device dictation with MLX (GigaAM, Whisper MLX) and GGUF (whisper.cpp) models. Auto-detects model format from files. Built-in model download from ggml-org/whisper.cpp. Dynamic validation, delete models from UI. Multilingual (40+ languages, auto-detect). No audio leaves your device.",
   "author": "FGJ666",

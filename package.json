@@ -1,7 +1,7 @@
 {
   "name": "universal-dictation-plugin",
-  "version": "0.1.1",
-  "description": "Universal on-device dictation for LearnHarness — MLX (GigaAM, Whisper MLX) and GGUF (whisper.cpp) models with automatic format detection.",
+  "version": "0.1.2",
+  "description": "Universal on-device dictation for LearnHarness \u2014 MLX (GigaAM, Whisper MLX) and GGUF (whisper.cpp) models with automatic format detection.",
   "type": "module",
   "private": true,
   "license": "AGPL-3.0-or-later",
