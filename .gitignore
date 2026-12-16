@@ -11,7 +11,8 @@ __pycache__/
 .idea/
 .pytest_cache/
 .coverage
-universal-dictation-dist.zip
+universal-dictation-*.zip
 # Lockfiles committed for reproducible builds:
 # package-lock.json
 # uv.lock
+IDEA.md

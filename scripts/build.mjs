@@ -20,7 +20,7 @@ try {
 }
 fs.rmSync(output, { recursive: true, force: true });
 fs.mkdirSync(path.join(output, "assets"), { recursive: true });
-fs.mkdirSync(path.join(output, "python"), { recursive: true });
+fs.mkdirSync(path.join(output, "assets", "python"), { recursive: true });
 
 const common = { absWorkingDir: root, bundle: true, target: "es2022", minify: true, legalComments: "eof", metafile: true };
 const node = { ...common, format: "cjs", platform: "node" };
@@ -44,29 +44,35 @@ for (const result of results) {
   }
 }
 
-// Copy static assets
-for (const file of ["manifest.json", "README.md", "AI_DISCLOSURE.md", "THIRD-PARTY.md", "IMPLEMENTATION_NOTES.md"]) {
+// Copy static assets. Catalog installers distribute package-root files and
+// everything under assets/ only, so docs live under assets/docs/.
+for (const file of ["README.md", "AI_DISCLOSURE.md", "THIRD-PARTY.md", "IMPLEMENTATION_NOTES.md"]) {
   if (fs.existsSync(path.join(root, file))) {
-    fs.copyFileSync(path.join(root, file), path.join(output, file));
+    fs.mkdirSync(path.join(output, "assets", "docs"), { recursive: true });
+    fs.copyFileSync(path.join(root, file), path.join(output, "assets", "docs", file));
   }
 }
+// The manifest must sit at the dist root next to the declared entries.
+fs.copyFileSync(path.join(root, "manifest.json"), path.join(output, "manifest.json"));
 fs.copyFileSync(path.join(root, "src/styles.css"), path.join(output, "styles.css"));
 
-// Copy Python server script and backends
-fs.copyFileSync(path.join(root, "python/dictation_server.py"), path.join(output, "python/dictation_server.py"));
-fs.cpSync(path.join(root, "python/backends"), path.join(output, "python/backends"), { recursive: true });
+// Copy Python server script and backends into assets/ (skip __pycache__ noise).
+const noCache = (src) => !src.includes("__pycache__") && !src.endsWith(".pyc");
+fs.copyFileSync(path.join(root, "python/dictation_server.py"), path.join(output, "assets/python/dictation_server.py"));
+fs.cpSync(path.join(root, "python/backends"), path.join(output, "assets/python/backends"), { recursive: true, filter: noCache });
 
-fs.mkdirSync(path.join(output, "licenses"));
+const licenseDir = path.join(output, "assets", "licenses");
+if (bundled.size) fs.mkdirSync(licenseDir, { recursive: true });
 for (const name of [...bundled].sort()) {
   const directory = path.join(root, "node_modules", name);
   const licenses = fs.readdirSync(directory).filter((file) => /^licen[sc]e/i.test(file));
   if (!licenses.length) throw new Error(`Missing license file for bundled dependency ${name}.`);
   for (const file of licenses) {
-    fs.copyFileSync(path.join(directory, file), path.join(output, "licenses", `${name.replaceAll("/", "-")}-${file}`));
+    fs.copyFileSync(path.join(directory, file), path.join(licenseDir, `${name.replaceAll("/", "-")}-${file}`));
   }
 }
 
 const size = (file) => `${(fs.statSync(path.join(output, file)).size / 1024).toFixed(1)} kB`;
 console.log(`Built Universal dictation into ${output}`);
-console.log(`main.js ${size("main.js")}, backend.cjs ${size("backend.cjs")}, assets/pcm-worklet.js ${size("assets/pcm-worklet.js")}, python/dictation_server.py ${size("python/dictation_server.py")}`);
+console.log(`main.js ${size("main.js")}, backend.cjs ${size("backend.cjs")}, assets/pcm-worklet.js ${size("assets/pcm-worklet.js")}, assets/python/dictation_server.py ${size("assets/python/dictation_server.py")}`);
 console.log(`Bundled dependencies: ${[...bundled].sort().join(", ") || "none"}`);

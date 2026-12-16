@@ -148,6 +148,17 @@ export async function listAvailableModels(currentModelPath: string, dataDirector
   return models;
 }
 
+/** Resolve the Python worker script inside the installed package.
+ * Community-catalog installs distribute files at the package root and under
+ * `assets/` only, so the shipped layout is `assets/python/`. The top-level
+ * `python/` fallback keeps legacy builds (full-dist local installs) working. */
+export function resolveServerScript(directory: string): string {
+  const modern = path.join(directory, "assets", "python", "dictation_server.py");
+  if (fs.existsSync(modern)) return modern;
+  const legacy = path.join(directory, "python", "dictation_server.py");
+  return fs.existsSync(legacy) ? legacy : modern;
+}
+
 export function activate(ctx: PluginBackendContext): () => void {
   const settingsFile = path.join(ctx.dataDirectory, "settings.json");
   let settings: Settings;
@@ -245,7 +256,7 @@ export function activate(ctx: PluginBackendContext): () => void {
     engineLoadMs = undefined;
     changed();
 
-    const serverScript = path.join(ctx.directory, "python", "dictation_server.py");
+    const serverScript = resolveServerScript(ctx.directory);
     if (!fs.existsSync(serverScript)) {
       engineState = "error";
       engineError = `Python server script not found at ${serverScript}. Reinstall the plugin.`;
