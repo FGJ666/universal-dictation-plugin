@@ -51,15 +51,32 @@ jobs:
 
       - name: Package dist
         run: |
+          version=$(node -p "require('./dist/manifest.json').version")
+          echo "ZIP_NAME=universal-dictation-${version}.zip" >> "$GITHUB_ENV"
           cd dist
-          zip -r ../universal-dictation-dist.zip . -x '**/__pycache__/*' '**/*.pyc'
+          zip -r "../universal-dictation-${version}.zip" . -x '**/__pycache__/*' '**/*.pyc'
           cd ..
+
+      # The catalog requires exactly one ZIP per release: drop every other
+      # .zip asset (legacy names, stale builds) before uploading this one.
+      - name: Enforce single-asset release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name' \
+              | grep '\.zip$' | grep -vxF "$ZIP_NAME" \
+              | while read -r stale; do
+                  echo "Deleting stale asset: $stale"
+                  gh release delete-asset "$RELEASE_TAG" "$stale" --yes
+                done
+          fi
 
       - name: Create release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.RELEASE_TAG }}
-          files: universal-dictation-dist.zip
+          files: ${{ env.ZIP_NAME }}
           generate_release_notes: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
