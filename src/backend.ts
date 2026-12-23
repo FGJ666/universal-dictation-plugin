@@ -17,6 +17,7 @@ import {
   type Status,
 } from "./contract.ts";
 import { DictationClient, type DictationClientOptions, type DictationEvents } from "./dictation-client.ts";
+import { startBridgeServer, type BridgeDeps, type BridgeServerHandle } from "./bridge.ts";
 import { Sessions, type SessionEngine } from "./sessions.ts";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -248,9 +249,20 @@ export function activate(ctx: PluginBackendContext): () => void {
   let engineState: "unloaded" | "loading" | "ready" | "error" = "unloaded";
   let engineError: string | undefined;
   let engineLoadMs: number | undefined;
+  /** Runtime-only model override used by the native-mic bridge; never persisted. */
+  let runtimeModelPath: string | undefined;
+  /** The model path the engine should use: the runtime override when set, else the persisted setting. */
+  const effectiveModelPath = (): string => runtimeModelPath ?? settings.modelPath;
+  /** Resolves when an in-flight startEngine() completes (success or failure). */
+  let engineLoadWait: Promise<void> | undefined;
 
   async function startEngine(): Promise<void> {
-    if (engineState === "loading" || engineState === "ready") return;
+    if (engineState === "loading" || engineState === "ready") {
+      // A start is already in flight (preload/warm/bridge): wait for its
+      // 'loaded' reply instead of spawning a second worker or returning early.
+      if (engineState === "loading" && engineLoadWait) await engineLoadWait;
+      return;
+    }
     engineState = "loading";
     engineError = undefined;
     engineLoadMs = undefined;
@@ -310,26 +322,31 @@ export function activate(ctx: PluginBackendContext): () => void {
       },
     };
 
+    const modelPath = effectiveModelPath();
     const clientOptions: DictationClientOptions = {
       serverScript,
-      modelPath: settings.modelPath,
+      modelPath,
       futureContextMs: settings.futureContextMs,
       precision: settings.precision,
       uvExecutable: "/opt/homebrew/bin/uv",
-      dependencies: dependenciesFor(settings.modelPath),
+      dependencies: dependenciesFor(modelPath),
     };
 
     client = new DictationClient(clientOptions, events);
     dictationClient = client;
 
+    const loading = client.start().then(() => undefined);
+    engineLoadWait = loading;
     try {
-      await client.start();
+      await loading;
     } catch (err) {
       engineState = "error";
       engineError = err instanceof Error ? err.message : String(err);
       dictationClient = undefined;
       changed();
       throw err;
+    } finally {
+      if (engineLoadWait === loading) engineLoadWait = undefined;
     }
   }
 
@@ -401,6 +418,75 @@ export function activate(ctx: PluginBackendContext): () => void {
     }),
   });
 
+  // --- Native-mic bridge ("Custom transcription server") -------------------
+  // Serves an OpenAI-compatible /audio/transcriptions endpoint on loopback so
+  // LearnHarness's native microphone can transcribe with this plugin's model.
+
+  let bridge: BridgeServerHandle | undefined;
+  let bridgeError: string | undefined;
+  let bridgeTask: Promise<void> | undefined;
+
+  const bridgeDeps: BridgeDeps = {
+    currentModelPath: () => effectiveModelPath(),
+    listModels: () => listAvailableModels(effectiveModelPath(), ctx.dataDirectory),
+    health: () => ({
+      engine: engineState,
+      model: effectiveModelPath() ? path.basename(effectiveModelPath()) : null,
+    }),
+    ensureWorker: async (modelPath?: string) => {
+      if (modelPath !== undefined && path.resolve(modelPath) !== path.resolve(effectiveModelPath())) {
+        // Hot-swap: replace the running engine with the requested model for
+        // this request only. settings.modelPath (the persisted choice) is
+        // left untouched — the override is runtime-only.
+        runtimeModelPath = modelPath;
+        await restartEngine();
+      }
+      if (engineState === "loading" && engineLoadWait && dictationClient) {
+        // A start is already in flight (preload/warm): wait for its reply.
+        await engineLoadWait;
+      } else if (engineState === "unloaded" || engineState === "error" || !dictationClient) {
+        // Not running (or state claims ready but the worker is gone, e.g. a
+        // stale 'loaded' from a replaced worker): start it. The first cold
+        // start can take several seconds while the model loads.
+        if (engineState === "ready" || engineState === "loading") engineState = "error";
+        await startEngine();
+      }
+      const client = dictationClient;
+      if (!client) throw new Error("Engine not running");
+      return {
+        transcribe: (pcmBase64: string, language: string) => client.transcribe(pcmBase64, language),
+      };
+    },
+  };
+
+  /** (Re)bind the bridge server to match the current bridge settings. */
+  function applyBridge(): Promise<void> {
+    bridgeTask = (async () => {
+      if (bridge) {
+        const previous = bridge;
+        bridge = undefined;
+        await previous.close();
+      }
+      if (disposed || !settings.bridgeEnabled) return;
+      try {
+        const handle = await startBridgeServer(bridgeDeps, { port: settings.bridgePort });
+        if (disposed) {
+          await handle.close();
+          return;
+        }
+        bridge = handle;
+        bridgeError = undefined;
+      } catch (error) {
+        // EADDRINUSE & friends: surface a clear status, never crash the backend.
+        bridgeError = error instanceof Error ? error.message : String(error);
+        console.error(
+          `[Universal Dictation] Native dictation bridge could not listen on 127.0.0.1:${settings.bridgePort}: ${bridgeError}`,
+        );
+      }
+    })();
+    return bridgeTask;
+  }
+
   function status(): Status {
     const modelExists = isValidModel(settings.modelPath);
     return {
@@ -415,6 +501,12 @@ export function activate(ctx: PluginBackendContext): () => void {
       },
       sessionActive: sessions.active,
       dataDirectory: ctx.dataDirectory,
+      bridge: {
+        enabled: settings.bridgeEnabled,
+        port: settings.bridgePort,
+        listening: bridge?.listening() ?? false,
+        error: bridge ? bridge.error() : bridgeError,
+      },
     };
   }
 
@@ -427,6 +519,9 @@ export function activate(ctx: PluginBackendContext): () => void {
     } finally {
       fs.rmSync(temporary, { force: true });
     }
+    // A persisted model change (settings UI, model download, model deletion)
+    // always wins over a runtime bridge override.
+    if (next.modelPath !== settings.modelPath) runtimeModelPath = undefined;
     settings = next;
   }
 
@@ -450,11 +545,13 @@ export function activate(ctx: PluginBackendContext): () => void {
       // Reload model if relevant settings changed (compute BEFORE save updates settings)
       const reload = (["modelPath", "futureContextMs", "precision"] as const).some((key) => next[key] !== settings[key]);
       if (reload && sessions.active) throw new Error("Stop dictating before changing this setting.");
+      const bridgeChanged = next.bridgeEnabled !== settings.bridgeEnabled || next.bridgePort !== settings.bridgePort;
       save(next);
       if (reload) {
         await stopEngine();
         if (next.preload) void startEngine().catch(() => undefined);
       }
+      if (bridgeChanged) await applyBridge();
       changed();
       return status();
     }),
@@ -568,12 +665,24 @@ export function activate(ctx: PluginBackendContext): () => void {
     void startEngine().catch(() => undefined);
   }
 
+  // Native-mic bridge: serve the "Custom transcription server" endpoint on
+  // loopback so LearnHarness's own microphone can transcribe with this
+  // plugin's model. Listen failures (e.g. EADDRINUSE) surface via status().
+  if (settings.bridgeEnabled) void applyBridge();
+
   return async () => {
     if (disposed) return;
     disposed = true;
     clearTimeout(hint);
     unregister.splice(0).forEach((dispose) => dispose());
     sessions.dispose();
+    await bridgeTask?.catch(() => undefined);
+    if (bridge) {
+      const handle = bridge;
+      bridge = undefined;
+      await handle.close();
+    }
+    runtimeModelPath = undefined;
     await stopEngine();
   };
 }

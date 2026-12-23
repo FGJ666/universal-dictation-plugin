@@ -214,6 +214,10 @@ export interface Settings {
   unloadAfterMinutes: number;
   /** Model precision. */
   precision: Precision;
+  /** Serve the native-mic bridge for LearnHarness's "Custom transcription server" engine. */
+  bridgeEnabled: boolean;
+  /** Loopback port for the native-mic bridge HTTP server. */
+  bridgePort: number;
 }
 
 export const DEFAULT_MODEL_PATH = (() => {
@@ -234,10 +238,13 @@ export const DEFAULT_SETTINGS: Readonly<Settings> = Object.freeze({
   preload: true,
   unloadAfterMinutes: 30,
   precision: "float16",
+  bridgeEnabled: true,
+  bridgePort: 8770,
 });
 
 export const LIMITS = {
   unloadAfterMinutes: { min: 0, max: 720 },
+  bridgePort: { min: 1, max: 65535 },
 } as const;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -285,6 +292,13 @@ export function parseSettingsPatch(value: unknown): SettingsPatch {
         break;
       case "unloadAfterMinutes":
         patch.unloadAfterMinutes = integerIn(entry, LIMITS.unloadAfterMinutes, "Unload delay");
+        break;
+      case "bridgeEnabled":
+        if (typeof entry !== "boolean") throw new Error("Native dictation bridge must be on or off.");
+        patch.bridgeEnabled = entry;
+        break;
+      case "bridgePort":
+        patch.bridgePort = integerIn(entry, LIMITS.bridgePort, "Bridge port");
         break;
       case "modelPath":
         if (typeof entry !== "string" || entry.length > 4096 || /[\0\r\n]/.test(entry))
@@ -352,6 +366,13 @@ export interface InstallProgress {
   error?: string;
 }
 
+export interface BridgeStatus {
+  enabled: boolean;
+  port: number;
+  listening: boolean;
+  error?: string;
+}
+
 export interface Status {
   settings: Settings;
   platform: { key: string; supported: boolean };
@@ -365,6 +386,8 @@ export interface Status {
   sessionActive: boolean;
   /** Plugin data directory (for frontend to check plugin-managed model paths). */
   dataDirectory: string;
+  /** Native-mic bridge ("Custom transcription server") HTTP server state. */
+  bridge?: BridgeStatus;
 }
 
 export type SessionState = "loading" | "listening" | "ended";
