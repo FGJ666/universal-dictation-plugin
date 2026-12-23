@@ -80,6 +80,48 @@ Requiere `pywhispercpp` o los bindings de Python de whisper.cpp. Si faltan los b
 
 320 ms y float16 son los valores por defecto porque ofrecen el mejor equilibrio entre velocidad y precisión en un portátil. Si te sobra memoria y quieres máxima precisión, cambia a 640 ms y float32.
 
+## Integración con el dictado nativo
+
+El dictado nativo de LearnHarness 0.9.3 incluye un selector de motor con **Custom transcription server**: envía audio multipart estilo OpenAI a `{customBaseUrl}/audio/transcriptions` y espera `{"text":"..."}` como respuesta. Este plugin sirve exactamente ese endpoint en loopback, por lo que el botón de micrófono nativo de LearnHarness transcribe con el modelo de este plugin (GigaAM, Whisper MLX, whisper.cpp GGUF). El bridge solo escucha en 127.0.0.1: el audio no sale del equipo. Este motor personalizado no necesita clave de API y el host le da un tiempo de espera de 300 s.
+
+### Configuración
+
+1. Actualiza LearnHarness a 0.9.3 o posterior.
+2. Instala y activa este plugin (ver [Instalación](#instalación)).
+3. En LearnHarness, abre Settings → Dictation y elige el motor **Custom transcription server**.
+4. Fija la URL del servidor en `http://127.0.0.1:8770/v1`; debe coincidir con el puerto del bridge del plugin (8770 por defecto).
+5. Deja el campo model vacío, o consulta [el campo model](#el-campo-model) más abajo.
+
+El bridge viene activado por defecto (`bridgeEnabled: true`). Los ajustes del plugin son **Native dictation bridge (Custom transcription server)** y **Native dictation bridge port**.
+
+### Cambiar el puerto o desactivar el bridge
+
+- **Cambiar el puerto:** ajusta **Native dictation bridge port** en los ajustes del plugin y luego actualiza la URL del servidor en LearnHarness Settings → Dictation → Custom transcription server a `http://127.0.0.1:<puerto-nuevo>/v1`.
+- **Desactivar el bridge:** desactiva **Native dictation bridge (Custom transcription server)** en los ajustes del plugin. El panel de dictado del propio plugin sigue funcionando.
+
+### El campo model
+
+El campo model de los ajustes de Custom transcription server elige qué modelo usa el bridge en cada petición:
+
+- **Vacío, o coincide con el modelo seleccionado actualmente en el plugin** → el bridge usa el modelo configurado en el plugin.
+- **El nombre de cualquier modelo que el plugin conoce** — los modelos detectados en `~/.lmstudio/models` más los ya descargados por el plugin — coincidente sin distinguir mayúsculas → el bridge cambia en caliente el motor a ese modelo para la petición, sin tocar el ajuste del plugin. La primera petición tras el cambio tarda 3–6 s extra al cargar el modelo.
+- **Un nombre desconocido** → el bridge responde HTTP 400 con un mensaje claro.
+
+Puedes consultar el estado del motor en cualquier momento con `GET http://127.0.0.1:8770/health`, que devuelve el motor y el modelo.
+
+### Por lotes, no en streaming
+
+El motor nativo funciona por lotes: el texto llega después de dejar de grabar; no hay parciales en vivo. El panel de dictado del propio plugin sigue ofreciendo transcripciones parciales en streaming: déjalo abierto si quieres ver el texto conforme hablas.
+
+### ¿Por qué no LM Studio directamente?
+
+LM Studio no tiene el endpoint `/audio/transcriptions` y no puede cargar arquitecturas no chat como `gigaam_mlx`, así que una URL de LM Studio no puede funcionar. Este bridge es la vía compatible para usar el mismo modelo con el botón de micrófono nativo.
+
+### Solución de problemas
+
+- **`EADDRINUSE`**: otro proceso ya usa el puerto. Cambia **Native dictation bridge port** en los ajustes del plugin (y la URL del servidor en LearnHarness).
+- **«Custom transcription failed (400/502)»**: 400 suele indicar un nombre de modelo desconocido o audio defectuoso; 502 indica un fallo del motor. Revisa `GET /health` para ver el estado del motor y comprueba el nombre del modelo como se describe arriba.
+
 ## Cómo usarlo
 
 Activa el plugin, elige un modelo en Settings → Model y pulsa Dictate. El texto aparece en el campo activo mientras hablas. No hay interfaz adicional que aprender.

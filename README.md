@@ -80,6 +80,48 @@ Requires `pywhispercpp` or whisper.cpp Python bindings. If the bindings are miss
 
 320 ms and float16 are the defaults because they hit the best balance between speed and accuracy on a laptop. If you have memory to spare and want maximum accuracy, switch to 640 ms and float32.
 
+## Native dictation integration
+
+LearnHarness 0.9.3's built-in dictation gained an engine selector with **Custom transcription server**: it POSTs OpenAI-style multipart audio to `{customBaseUrl}/audio/transcriptions` and expects `{"text":"..."}` back. This plugin serves exactly that endpoint on loopback, so LearnHarness's native microphone button transcribes with this plugin's model (GigaAM, Whisper MLX, whisper.cpp GGUF). The bridge listens on 127.0.0.1 only — audio never leaves the machine. The custom engine needs no API key, and the host gives it a 300-second timeout.
+
+### Setting it up
+
+1. Update LearnHarness to 0.9.3 or later.
+2. Install and enable this plugin (see [Install](#install)).
+3. In LearnHarness, open Settings → Dictation and choose the engine **Custom transcription server**.
+4. Set the server URL to `http://127.0.0.1:8770/v1` — it must match the plugin's bridge port (default 8770).
+5. Leave the model field empty, or see [The model field](#the-model-field) below.
+
+The bridge is on by default (`bridgeEnabled: true`). The plugin settings rows are **Native dictation bridge (Custom transcription server)** and **Native dictation bridge port**.
+
+### Changing the port or disabling the bridge
+
+- **Change the port:** set **Native dictation bridge port** in the plugin settings, then update the server URL in LearnHarness Settings → Dictation → Custom transcription server to `http://127.0.0.1:<new-port>/v1`.
+- **Disable the bridge:** turn off **Native dictation bridge (Custom transcription server)** in the plugin settings. The plugin's own dictation panel keeps working.
+
+### The model field
+
+The model field in the Custom transcription server settings picks which model the bridge uses per request:
+
+- **Empty, or matching the currently selected plugin model** → the bridge uses the model configured in the plugin.
+- **The name of any model the plugin knows** — models scanned from `~/.lmstudio/models` plus models already downloaded by the plugin — matched case-insensitively → the bridge hot-swaps the engine to that model for the request, without changing your plugin setting. The first request after a swap takes 3–6 s extra while the model loads.
+- **An unknown name** → the bridge replies with HTTP 400 and a clear message.
+
+You can check the engine state any time with `GET http://127.0.0.1:8770/health`, which returns the engine and model.
+
+### Batch, not streaming
+
+The native engine is batch: text arrives after you stop recording; there are no live partial transcripts. The plugin's own dictation panel still provides streaming partial transcripts — keep it open if you want to watch text appear as you speak.
+
+### Why not LM Studio directly
+
+LM Studio has no `/audio/transcriptions` endpoint and cannot load non-chat architectures such as `gigaam_mlx`, so pointing LearnHarness at a LM Studio URL cannot work. This bridge is the supported path to run the same models with the native microphone button.
+
+### Troubleshooting
+
+- **`EADDRINUSE`** — another process already uses the port. Change **Native dictation bridge port** in the plugin settings (and the server URL in LearnHarness).
+- **"Custom transcription failed (400/502)"** — 400 usually means an unknown model name or malformed audio; 502 means the engine failed. Check `GET /health` for the engine state and verify the model name as described above.
+
 ## Using it
 
 Enable the plugin, choose a model in Settings → Model, and press Dictate. Text shows up in the active field as you speak. No extra UI to learn.

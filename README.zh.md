@@ -80,6 +80,48 @@ node universal-dictation-plugin/scripts/install-plugin-local.mjs "<插件目录>
 
 默认 320 毫秒与 float16，是笔记本上速度与准确度的最佳平衡。内存充足且追求最高准确度时，可改为 640 毫秒与 float32。
 
+## 原生听写集成
+
+LearnHarness 0.9.3 的原生听写新增了引擎选择器，其中包含 **Custom transcription server**：它向 `{customBaseUrl}/audio/transcriptions` 发送 OpenAI 风格的 multipart 音频请求，并期望返回 `{"text":"..."}`。本插件在回环地址上提供的正是这样一个端点，因此 LearnHarness 原生的麦克风按钮可以用本插件的模型（GigaAM、Whisper MLX、whisper.cpp GGUF）进行转写。桥接只监听 127.0.0.1——音频不会离开本机。该自定义引擎无需 API 密钥，宿主超时为 300 秒。
+
+### 设置步骤
+
+1. 将 LearnHarness 升级到 0.9.3 或更高版本。
+2. 安装并启用本插件（见[安装](#安装)）。
+3. 在 LearnHarness 中打开 Settings → Dictation，将引擎设为 **Custom transcription server**。
+4. 将服务器 URL 设为 `http://127.0.0.1:8770/v1`——必须与插件的桥接端口一致（默认 8770）。
+5. model 字段留空，或参见下文[model 字段](#model-字段)。
+
+桥接默认开启（`bridgeEnabled: true`）。插件设置中有 **Native dictation bridge (Custom transcription server)** 和 **Native dictation bridge port** 两项。
+
+### 更改端口或关闭桥接
+
+- **更改端口：** 在插件设置中修改 **Native dictation bridge port**，然后把 LearnHarness Settings → Dictation → Custom transcription server 里的服务器 URL 改为 `http://127.0.0.1:<新端口>/v1`。
+- **关闭桥接：** 在插件设置中关闭 **Native dictation bridge (Custom transcription server)**。插件自带的听写面板仍可正常使用。
+
+### model 字段
+
+Custom transcription server 设置中的 model 字段决定每个请求使用哪个模型：
+
+- **留空，或与当前插件所选模型一致** → 桥接使用插件中配置的模型。
+- **插件已知的任意模型名称**——从 `~/.lmstudio/models` 扫描到的模型，加上插件已下载的模型——不区分大小写匹配 → 桥接会热切换到该模型来处理请求，且不会更改插件设置。切换后的第一个请求会多花 3–6 秒加载模型。
+- **未知名称** → 桥接返回 HTTP 400 及明确的错误信息。
+
+随时可以通过 `GET http://127.0.0.1:8770/health` 查看引擎状态，它会返回当前引擎和模型。
+
+### 批量而非流式
+
+原生引擎是批处理的：文字在停止录音后到达，没有实时部分结果。插件自带的听写面板仍提供流式部分转写——如需边说边看文字，请保留该面板。
+
+### 为什么不直接用 LM Studio
+
+LM Studio 没有 `/audio/transcriptions` 端点，也无法加载 `gigaam_mlx` 等非对话架构，因此指向 LM Studio 的 URL 无法工作。本桥接是使用原生麦克风按钮运行同一模型的支持路径。
+
+### 故障排除
+
+- **`EADDRINUSE`** —— 端口已被其他进程占用。在插件设置中更改 **Native dictation bridge port**（并同步更新 LearnHarness 中的服务器 URL）。
+- **"Custom transcription failed (400/502)"** —— 400 通常表示模型名称未知或音频有误；502 表示引擎故障。查看 `GET /health` 的引擎状态，并按上文核对模型名称。
+
 ## 使用
 
 启用插件，在 Settings → Model 选择模型，按下 Dictate。说话时文字会出现在当前输入框，无需学习额外界面。
