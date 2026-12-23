@@ -18,10 +18,13 @@ JSONL protocol over stdin/stdout (same as gigaam-dictation-plugin):
        {type:'audio', session, pcm16_base64}
        {type:'finish', session}
        {type:'cancel', session}
+       {type:'transcribe', id, pcm_b64, language?}
        {type:'shutdown'}
   Out: {type:'loaded', load_ms, format?, model_type?}
        {type:'text', session, text, processed}
        {type:'done', session, text, processed}
+       {type:'transcribed', id, text}
+       {type:'transcribe-error', id, message}
        {type:'session-error', session, message}
        {type:'load-error', message}
 
@@ -42,6 +45,10 @@ import numpy as np
 
 # Test mode: simulate all backends without MLX/whisper.cpp
 TEST_MODE = os.environ.get("DICTATION_TEST_MODE") == "1"
+
+# Batch transcription limit: 10 minutes of 16 kHz mono Int16LE PCM
+# (16000 samples/s * 2 bytes * 600 s = 19,200,000 bytes).
+MAX_BATCH_PCM_BYTES = 19_200_000
 
 # Configure logging to stderr only
 logging.basicConfig(
@@ -245,6 +252,52 @@ class DictationServer:
 
         return backend.cancel_session(session)
 
+    def handle_transcribe(self, msg: dict) -> dict:
+        """Batch-transcribe a complete PCM buffer in one synchronous request.
+
+        Protocol: {type:'transcribe', id, pcm_b64, language?} ->
+        {type:'transcribed', id, text} | {type:'transcribe-error', id, message}.
+        Every request gets exactly one terminal reply carrying the request id,
+        so a client can never hang waiting for correlation.
+        """
+        req_id = msg.get("id", "")
+        pcm_b64 = msg.get("pcm_b64")
+        language = msg.get("language", "")
+
+        if pcm_b64 is None:
+            return {"type": "transcribe-error", "id": req_id, "message": "missing pcm_b64"}
+        if not isinstance(pcm_b64, str):
+            return {"type": "transcribe-error", "id": req_id, "message": "pcm_b64 must be a string"}
+
+        try:
+            pcm_bytes = base64.b64decode(pcm_b64, validate=True)
+        except Exception as e:
+            return {"type": "transcribe-error", "id": req_id, "message": f"invalid base64: {e}"}
+
+        if len(pcm_bytes) % 2 != 0:
+            return {"type": "transcribe-error", "id": req_id, "message": "pcm_b64 length must be even (16-bit samples)"}
+
+        if len(pcm_bytes) > MAX_BATCH_PCM_BYTES:
+            return {
+                "type": "transcribe-error",
+                "id": req_id,
+                "message": f"audio too long: {len(pcm_bytes)} bytes exceeds the 10 minute limit ({MAX_BATCH_PCM_BYTES} bytes of 16 kHz mono Int16LE PCM)",
+            }
+
+        backend = self._get_active_backend()
+        if backend is None:
+            return {"type": "transcribe-error", "id": req_id, "message": "model not loaded"}
+
+        # Convert Int16LE to the float32 [-1.0, 1.0] form the backends expect.
+        pcm16 = np.frombuffer(pcm_bytes, dtype=np.int16)
+        audio_float = pcm16.astype(np.float32) / 32768.0
+
+        # Backends normalize ''/auto/multi to autodetect and reduce region
+        # codes (zh-TW -> zh) themselves, exactly like the streaming path.
+        result = backend.transcribe_batch(audio_float, language)
+        result["id"] = req_id
+        return result
+
     def handle_shutdown(self) -> None:
         """Shutdown server and all backends."""
         log.info("Shutdown requested")
@@ -301,6 +354,8 @@ def main():
                 response = server.handle_finish(msg)
             elif msg_type == "cancel":
                 response = server.handle_cancel(msg)
+            elif msg_type == "transcribe":
+                response = server.handle_transcribe(msg)
             elif msg_type == "shutdown":
                 server.handle_shutdown()
                 break
@@ -316,6 +371,9 @@ def main():
             log.error(f"Handler error for {msg_type}: {e}\n{traceback.format_exc()}")
             if msg_type == "load":
                 response = {"type": "load-error", "message": str(e)}
+            elif msg_type == "transcribe":
+                # Always answer with the request id so the client never hangs.
+                response = {"type": "transcribe-error", "id": msg.get("id", ""), "message": str(e)}
             else:
                 session = msg.get("session", "")
                 response = {"type": "session-error", "session": session, "message": str(e)}

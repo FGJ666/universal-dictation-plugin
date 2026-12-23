@@ -322,6 +322,30 @@ class GGUFBackend:
             self.session_processed_samples = 0
             return {"type": "session-error", "session": session, "message": str(e)}
 
+    def transcribe_batch(self, audio: np.ndarray, language: Optional[str] = None) -> dict:
+        """Transcribe a complete float32 buffer in one synchronous call.
+
+        ``audio`` is a float32 array in [-1.0, 1.0] at 16 kHz mono. Returns
+        ``{"type": "transcribed", "text": ...}`` or
+        ``{"type": "transcribe-error", "message": ...}``; the router attaches
+        the request id. whisper.cpp expects a language string where "" means
+        auto-detect, so ''/auto/multi normalize to "" and region codes like
+        zh-TW reduce to the base language, matching the streaming path.
+        """
+        if self.model is None:
+            return {"type": "transcribe-error", "message": "model not loaded"}
+
+        try:
+            if TEST_MODE:
+                text = MockStream().flush()
+            else:
+                segments = self.model.transcribe(audio, language=normalize_gguf_language(language))
+                text = " ".join(seg.text for seg in segments).strip()
+            return {"type": "transcribed", "text": clean_transcript(text)}
+        except Exception as e:
+            log.error(f"Batch transcribe error: {e}\n{traceback.format_exc()}")
+            return {"type": "transcribe-error", "message": str(e)}
+
     def shutdown(self) -> None:
         """Shutdown the backend."""
         log.info("GGUF Backend shutdown requested")
@@ -333,6 +357,22 @@ class GGUFBackend:
         self.stream = None
         self.model = None
         self.model_path = None
+
+
+# Language codes that mean "let the model detect the language". whisper.cpp
+# expects a plain string where "" means auto-detect, so ''/auto/multi all map
+# to "" and region codes like zh-TW reduce to the base language.
+GGUF_AUTO_LANGUAGE_CODES = {"", "auto", "multi"}
+
+
+def normalize_gguf_language(language: Optional[str]) -> str:
+    """Map a plugin/host language code to one whisper.cpp accepts, or "" (auto)."""
+    if not language:
+        return ""
+    code = language.strip().lower().replace("_", "-")
+    if code in GGUF_AUTO_LANGUAGE_CODES:
+        return ""
+    return code.split("-", 1)[0]
 
 
 class WhisperCppStream:

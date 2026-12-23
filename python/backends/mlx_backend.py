@@ -25,6 +25,11 @@ from typing import Any, Optional
 
 import numpy as np
 
+try:
+    from .transcript_cleanup import clean_transcript
+except ImportError:  # pragma: no cover - direct script execution
+    from transcript_cleanup import clean_transcript
+
 # Test mode: simulate model without MLX/gigaam-mlx/mlx-whisper
 TEST_MODE = os.environ.get("DICTATION_TEST_MODE") == "1" or os.environ.get("MLX_TEST_MODE") == "1"
 
@@ -357,6 +362,69 @@ class MLXBackend:
             self.session_language = None
             self.session_processed_samples = 0
             return {"type": "session-error", "session": session, "message": str(e)}
+
+    # Batch transcription feeds 100 ms chunks (1600 samples at 16 kHz) through
+    # the same stream machinery the streaming sessions use.
+    BATCH_CHUNK_SAMPLES = 1600
+
+    def transcribe_batch(self, audio: np.ndarray, language: Optional[str] = None) -> dict:
+        """Transcribe a complete float32 buffer in one synchronous call.
+
+        ``audio`` is a float32 array in [-1.0, 1.0] at 16 kHz mono. Returns
+        ``{"type": "transcribed", "text": ...}`` or
+        ``{"type": "transcribe-error", "message": ...}``; the router attaches
+        the request id. Language ''/auto/multi normalizes to autodetect exactly
+        like the streaming path, and region codes (zh-TW) reduce to the base.
+        """
+        if self.model is None:
+            return {"type": "transcribe-error", "message": "model not loaded"}
+
+        try:
+            if self.model_type == "gigaam":
+                text = self._batch_gigaam(audio)
+            elif self.model_type == "whisper":
+                text = self._batch_whisper(audio, language)
+            else:
+                return {"type": "transcribe-error", "message": f"Unsupported MLX model type: {self.model_type}"}
+            return {"type": "transcribed", "text": text}
+        except Exception as e:
+            log.error(f"Batch transcribe error: {e}\n{traceback.format_exc()}")
+            return {"type": "transcribe-error", "message": str(e)}
+
+    def _batch_gigaam(self, audio: np.ndarray) -> str:
+        """Feed the whole buffer through a GigaAM stream and collect the text."""
+        if TEST_MODE:
+            stream = MockStream("gigaam")
+        else:
+            stream = self.model.create_stream(self.tokenizer, future_context_ms=self.future_context_ms)
+
+        parts: list[str] = []
+        for start in range(0, len(audio), self.BATCH_CHUNK_SAMPLES):
+            piece = stream.transcribe_partial(audio[start:start + self.BATCH_CHUNK_SAMPLES])
+            if piece:
+                parts.append(piece)
+        final = stream.flush()
+        if final:
+            parts.append(final)
+        return clean_transcript("".join(parts).strip())
+
+    def _batch_whisper(self, audio: np.ndarray, language: Optional[str]) -> str:
+        """Decode the whole buffer with mlx-whisper in one call."""
+        if TEST_MODE:
+            stream = MockStream("whisper")
+            for start in range(0, len(audio), self.BATCH_CHUNK_SAMPLES):
+                stream.transcribe_partial(audio[start:start + self.BATCH_CHUNK_SAMPLES])
+            return stream.flush().strip()
+
+        import mlx_whisper
+
+        kwargs: dict = {"fp16": True}
+        normalized = normalize_whisper_language(language)
+        if normalized is not None:
+            kwargs["language"] = normalized
+        result = mlx_whisper.transcribe(audio, path_or_hf_repo=self.model_path or "", **kwargs)
+        text = result.get("text", "") if isinstance(result, dict) else ""
+        return clean_transcript(str(text).strip())
 
     def shutdown(self) -> None:
         """Shutdown the backend."""
