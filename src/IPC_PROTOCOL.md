@@ -17,19 +17,20 @@ The server supports multiple backends:
 
 ## Spawning the Server
 
-The client spawns the server via `uv run` to auto-install dependencies:
+The client spawns the server via `uv run` against the **locked project
+environment**: `python/pyproject.toml` and `python/uv.lock` ship next to
+`dictation_server.py` (in `assets/python/`), so the dependency set is pinned
+and installed from the lock instead of re-resolved on every spawn:
 
 ```bash
-uv run --python 3.13 \
-  --with mlx \
-  --with gigaam-mlx \
-  --with mlx-whisper \
-  --with pywhispercpp \
-  --with numpy \
-  python -u dictation_server.py
+uv run --python 3.13 python -u dictation_server.py
 ```
 
-Working directory: the directory containing `dictation_server.py`.
+Working directory: the directory containing `dictation_server.py`, where uv
+discovers `pyproject.toml` + `uv.lock`. When a data directory is available the
+client sets `UV_PROJECT_ENVIRONMENT=<dataDirectory>/venv`, keeping the
+uv-managed venv in plugin data instead of next to the (possibly read-only)
+lockfile.
 
 ---
 
