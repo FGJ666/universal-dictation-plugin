@@ -24,22 +24,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-/** Pick the uv `--with` dependency set for a model path.
- * GGUF (whisper.cpp) needs only pywhispercpp + numpy — no MLX, no git build.
- * Everything else is treated as MLX and gets the full Apple-Silicon set. */
-export function dependenciesFor(modelPath: string): string[] {
-  const lower = modelPath.toLowerCase();
-  const looksGguf = lower.endsWith(".gguf") || lower.includes("gguf");
-  if (looksGguf) return ["pywhispercpp", "numpy"];
-  return [
-    "mlx",
-    "gigaam-mlx@git+https://github.com/aystream/gigaam-mlx.git@v0.4.1",
-    "mlx-whisper",
-    "pywhispercpp",
-    "numpy",
-  ];
-}
-
 /** Check if a path is a valid model (MLX directory or GGUF file). */
 export function isValidModel(modelPath: string): boolean {
   if (!fs.existsSync(modelPath)) return false;
@@ -329,7 +313,10 @@ export function activate(ctx: PluginBackendContext): () => void {
       futureContextMs: settings.futureContextMs,
       precision: settings.precision,
       uvExecutable: "/opt/homebrew/bin/uv",
-      dependencies: dependenciesFor(modelPath),
+      // All worker dependencies are pinned in python/uv.lock — the backend no
+      // longer tweaks the uv package list per model. Point uv's project
+      // environment at plugin data so read-only installs keep working.
+      dataDirectory: ctx.dataDirectory,
     };
 
     client = new DictationClient(clientOptions, events);

@@ -31,10 +31,10 @@ export interface DictationClientOptions {
   spawnOptions?: SpawnOptions;
   /** uv executable path (auto-detected if not provided) */
   uvExecutable?: string;
-  /** Python packages to install via `uv run --with`. When omitted, a default
-   * MLX set is used. Pass a GGUF-only set (e.g. ["pywhispercpp", "numpy"]) for
-   * whisper.cpp models so no git/network build is required. */
-  dependencies?: string[];
+  /** Plugin data directory. When set, uv creates its project environment at
+   * <dataDirectory>/venv (UV_PROJECT_ENVIRONMENT) instead of the default
+   * .venv next to the lockfile, so read-only installs keep working. */
+  dataDirectory?: string;
   /** Use direct Python execution instead of uv run (for testing) */
   useDirectPython?: boolean;
   /** Python executable to use when useDirectPython is true */
@@ -150,9 +150,9 @@ export const isTranscribeErrorReply = (msg: unknown): msg is TranscribeErrorRepl
   typeof (msg as Record<string, unknown>).message === 'string';
 
 /**
- * Universal Dictation Client — spawns the Python worker via `uv run`
- * with all required dependencies (mlx, gigaam-mlx, mlx-whisper, openai-whisper, numpy)
- * and communicates via JSONL over stdin/stdout.
+ * Universal Dictation Client — spawns the Python worker via `uv run` against
+ * the locked project environment (pyproject.toml + uv.lock ship next to
+ * dictation_server.py) and communicates via JSONL over stdin/stdout.
  */
 export class DictationClient extends EventEmitter {
   private child: ChildProcess | null = null;
@@ -225,34 +225,32 @@ export class DictationClient extends EventEmitter {
         stdio: ['pipe', 'pipe', 'pipe'],
       };
     } else {
-      // Build uv run command with all required dependencies
+      // Locked project environment: pyproject.toml + uv.lock ship next to the
+      // server script, so `uv run` installs the exact locked dependency set
+      // instead of re-resolving ephemeral --with packages on every spawn.
       const uvExe = this.options.uvExecutable || 'uv';
       const serverDir = path.dirname(this.options.serverScript);
       const serverFile = path.basename(this.options.serverScript);
 
       command = uvExe;
-      const deps = this.options.dependencies ?? [
-        'mlx',
-        'gigaam-mlx@git+https://github.com/aystream/gigaam-mlx.git@v0.4.1',
-        'mlx-whisper',
-        'pywhispercpp',
-        'numpy',
-      ];
-      args = [
-        'run',
-        '--python', '3.13',
-        ...deps.flatMap((dep) => ['--with', dep]),
-        'python',
-        '-u',
-        serverFile,
-      ];
+      args = ['run', '--python', '3.13', 'python', '-u', serverFile];
 
-      // Run from the server script's directory so local imports work
+      // Run from the server script's directory: uv discovers pyproject.toml +
+      // uv.lock there, and local backend imports resolve against cwd.
       spawnOptions = {
         ...this.options.spawnOptions,
         cwd: serverDir,
         stdio: ['pipe', 'pipe', 'pipe'],
       };
+      if (this.options.dataDirectory) {
+        // uv would otherwise create .venv next to the lockfile inside the
+        // (possibly read-only) install directory; keep it in plugin data.
+        spawnOptions.env = {
+          ...process.env,
+          ...this.options.spawnOptions?.env,
+          UV_PROJECT_ENVIRONMENT: path.join(this.options.dataDirectory, 'venv'),
+        };
+      }
     }
 
     this.child = spawn(command, args, spawnOptions);

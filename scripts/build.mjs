@@ -56,10 +56,15 @@ for (const file of ["README.md", "AI_DISCLOSURE.md", "THIRD-PARTY.md", "IMPLEMEN
 fs.copyFileSync(path.join(root, "manifest.json"), path.join(output, "manifest.json"));
 fs.copyFileSync(path.join(root, "src/styles.css"), path.join(output, "styles.css"));
 
-// Copy Python server script and backends into assets/ (skip __pycache__ noise).
+// Copy Python server script, backends, and the locked project environment
+// (pyproject.toml + uv.lock) into assets/ so the worker's `uv run` resolves
+// from the lockfile instead of re-resolving packages on every spawn
+// (skip __pycache__ noise).
 const noCache = (src) => !src.includes("__pycache__") && !src.endsWith(".pyc");
 fs.copyFileSync(path.join(root, "python/dictation_server.py"), path.join(output, "assets/python/dictation_server.py"));
 fs.cpSync(path.join(root, "python/backends"), path.join(output, "assets/python/backends"), { recursive: true, filter: noCache });
+fs.copyFileSync(path.join(root, "python/pyproject.toml"), path.join(output, "assets/python/pyproject.toml"));
+fs.copyFileSync(path.join(root, "python/uv.lock"), path.join(output, "assets/python/uv.lock"));
 
 const licenseDir = path.join(output, "assets", "licenses");
 if (bundled.size) fs.mkdirSync(licenseDir, { recursive: true });
