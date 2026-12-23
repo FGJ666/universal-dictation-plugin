@@ -561,6 +561,27 @@ function settingsRows(
       onChange: (unloadAfterMinutes: number) => change({ unloadAfterMinutes }),
     },
     {
+      key: "bridgeEnabled",
+      type: "toggle",
+      label: "Native dictation bridge (Custom transcription server)",
+      value: settings.bridgeEnabled,
+      description:
+        "Lets LearnHarness's own microphone transcribe with this plugin's model. To use it, open LearnHarness Settings → Dictation → Custom transcription server and enter http://127.0.0.1:<port>/v1 — with the default port that is http://127.0.0.1:8770/v1. Audio stays on this computer.",
+      onChange: (bridgeEnabled: boolean) => change({ bridgeEnabled }),
+    },
+    {
+      key: "bridgePort",
+      type: "number",
+      label: "Native dictation bridge port",
+      value: settings.bridgePort,
+      min: LIMITS.bridgePort.min,
+      max: LIMITS.bridgePort.max,
+      step: 1,
+      description:
+        "Loopback port the native dictation bridge listens on (127.0.0.1 only). Enter http://127.0.0.1:<port>/v1 in LearnHarness Settings → Dictation → Custom transcription server, using this port — for example http://127.0.0.1:8770/v1 by default.",
+      onChange: (bridgePort: number) => change({ bridgePort }),
+    },
+    {
       key: "modelPath",
       type: "dropdown",
       label: "Model",

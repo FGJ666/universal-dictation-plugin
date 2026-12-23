@@ -1,8 +1,22 @@
 import { spawn, ChildProcess } from 'node:child_process';
 import type { SpawnOptions } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import path from 'node:path';
 import { toBase64 } from './sessions.js';
+
+/**
+ * The LearnHarness native-mic bridge aborts its HTTP request at 300 s, so a
+ * one-shot transcription must answer well before that.
+ */
+export const TRANSCRIBE_TIMEOUT_MS = 280_000;
+
+export class TranscribeTimeoutError extends Error {
+  constructor() {
+    super('Transcription timed out');
+    this.name = 'TranscribeTimeoutError';
+  }
+}
 
 export interface DictationClientOptions {
   /** Path to the Python server script (dictation_server.py) */
@@ -25,6 +39,8 @@ export interface DictationClientOptions {
   useDirectPython?: boolean;
   /** Python executable to use when useDirectPython is true */
   pythonExecutable?: string;
+  /** One-shot transcription timeout (default {@link TRANSCRIBE_TIMEOUT_MS}). */
+  transcribeTimeoutMs?: number;
 }
 
 export interface DictationEvents {
@@ -50,7 +66,9 @@ interface AudioRequest { type: 'audio'; session: string; pcm16_base64: string; }
 interface FinishRequest { type: 'finish'; session: string; }
 interface CancelRequest { type: 'cancel'; session: string; }
 interface ShutdownRequest { type: 'shutdown'; }
-type OutgoingRequest = LoadRequest | StartRequest | AudioRequest | FinishRequest | CancelRequest | ShutdownRequest;
+/** One-shot batch transcription for the native-mic bridge (no streaming session). */
+interface TranscribeRequest { type: 'transcribe'; id: string; pcm_b64: string; language: string; }
+type OutgoingRequest = LoadRequest | StartRequest | AudioRequest | FinishRequest | CancelRequest | ShutdownRequest | TranscribeRequest;
 
 // Reply types
 interface LoadedReply { type: 'loaded'; load_ms: number; }
@@ -58,7 +76,9 @@ interface TextReply { type: 'text'; session: string; text: string; processed: nu
 interface DoneReply { type: 'done'; session: string; text: string; processed: number; }
 interface SessionErrorReply { type: 'session-error'; session: string; message: string; }
 interface LoadErrorReply { type: 'load-error'; message: string; }
-type IncomingReply = LoadedReply | TextReply | DoneReply | SessionErrorReply | LoadErrorReply;
+interface TranscribedReply { type: 'transcribed'; id: string; text: string; }
+interface TranscribeErrorReply { type: 'transcribe-error'; id: string; message: string; }
+type IncomingReply = LoadedReply | TextReply | DoneReply | SessionErrorReply | LoadErrorReply | TranscribedReply | TranscribeErrorReply;
 
 export const isFiniteNonNegative = (n: unknown): n is number =>
   typeof n === 'number' && Number.isFinite(n) && n >= 0;
@@ -111,6 +131,24 @@ export const isLoadErrorReply = (msg: unknown): msg is LoadErrorReply =>
   'message' in msg &&
   isNonEmptyString((msg as Record<string, unknown>).message);
 
+export const isTranscribedReply = (msg: unknown): msg is TranscribedReply =>
+  typeof msg === 'object' &&
+  msg !== null &&
+  (msg as Record<string, unknown>).type === 'transcribed' &&
+  'id' in msg &&
+  isNonEmptyString((msg as Record<string, unknown>).id) &&
+  'text' in msg &&
+  typeof (msg as Record<string, unknown>).text === 'string';
+
+export const isTranscribeErrorReply = (msg: unknown): msg is TranscribeErrorReply =>
+  typeof msg === 'object' &&
+  msg !== null &&
+  (msg as Record<string, unknown>).type === 'transcribe-error' &&
+  'id' in msg &&
+  isNonEmptyString((msg as Record<string, unknown>).id) &&
+  'message' in msg &&
+  typeof (msg as Record<string, unknown>).message === 'string';
+
 /**
  * Universal Dictation Client — spawns the Python worker via `uv run`
  * with all required dependencies (mlx, gigaam-mlx, mlx-whisper, openai-whisper, numpy)
@@ -126,6 +164,8 @@ export class DictationClient extends EventEmitter {
   private loadResolve: ((ms: number) => void) | null = null;
   private loadReject: ((err: Error) => void) | null = null;
   private sessionPromises = new Map<string, { resolve: (text: string) => void; reject: (err: Error) => void }>();
+  /** One-shot transcribe requests awaiting their correlated reply, keyed by request id. */
+  private transcribePromises = new Map<string, { resolve: (text: string) => void; reject: (err: Error) => void; timer: ReturnType<typeof setTimeout> }>();
   private shutdownPromise: Promise<void> | null = null;
   private shutdownResolve: (() => void) | null = null;
   private readonly requestQueue: OutgoingRequest[] = [];
@@ -245,6 +285,7 @@ export class DictationClient extends EventEmitter {
     this.activeSession = null;
     this.sessionPromises.forEach(({ reject }) => reject(new Error('Client stopped')));
     this.sessionPromises.clear();
+    this.rejectPendingTranscribes(new Error('Client stopped'));
 
     if (this.loadReject) {
       this.loadReject(new Error('Client stopped'));
@@ -341,6 +382,42 @@ export class DictationClient extends EventEmitter {
     });
   }
 
+  /**
+   * One-shot batch transcription (native-mic bridge): send the raw 16-bit PCM
+   * as base64 and await exactly one correlated {"type":"transcribed"} reply.
+   * Streaming notifications for other sessions are ignored while waiting.
+   */
+  async transcribe(pcm16Base64: string, language: string): Promise<string> {
+    if (!this.isRunning()) throw new Error('Client not running');
+
+    const id = randomUUID();
+    const timeoutMs = this.options.transcribeTimeoutMs ?? TRANSCRIBE_TIMEOUT_MS;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.transcribePromises.delete(id);
+        reject(new TranscribeTimeoutError());
+      }, timeoutMs);
+      timer.unref?.();
+      this.transcribePromises.set(id, { resolve, reject, timer });
+      try {
+        this.sendRequest({ type: 'transcribe', id, pcm_b64: pcm16Base64, language });
+      } catch (err) {
+        clearTimeout(timer);
+        this.transcribePromises.delete(id);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+
+  /** Reject every in-flight one-shot transcription (worker gone / stopping). */
+  private rejectPendingTranscribes(err: Error): void {
+    for (const pending of this.transcribePromises.values()) {
+      clearTimeout(pending.timer);
+      pending.reject(err);
+    }
+    this.transcribePromises.clear();
+  }
+
   private sendRequest(request: OutgoingRequest): void {
     if (!this.child?.stdin?.writable) {
       throw new Error('Process stdin not writable');
@@ -385,6 +462,7 @@ export class DictationClient extends EventEmitter {
     }
     this.sessionPromises.forEach(({ reject }) => reject(err));
     this.sessionPromises.clear();
+    this.rejectPendingTranscribes(err);
   }
 
   private handleProcessExit(code: number | null, signal: NodeJS.Signals | null): void {
@@ -402,6 +480,7 @@ export class DictationClient extends EventEmitter {
     }
     this.sessionPromises.forEach(({ reject }) => reject(new Error(`Process exited: code=${code}, signal=${signal}`)));
     this.sessionPromises.clear();
+    this.rejectPendingTranscribes(new Error(`Process exited: code=${code}, signal=${signal}`));
 
     if (this.shutdownResolve) {
       this.shutdownResolve();
@@ -467,6 +546,28 @@ export class DictationClient extends EventEmitter {
       }
       if (this.activeSession === msg.session) {
         this.activeSession = null;
+      }
+      return;
+    }
+
+    if (isTranscribedReply(msg)) {
+      this.emit('transcribed', msg.id, msg.text);
+      const pending = this.transcribePromises.get(msg.id);
+      if (pending) {
+        clearTimeout(pending.timer);
+        this.transcribePromises.delete(msg.id);
+        pending.resolve(msg.text);
+      }
+      return;
+    }
+
+    if (isTranscribeErrorReply(msg)) {
+      this.emit('transcribeError', msg.id, msg.message);
+      const pending = this.transcribePromises.get(msg.id);
+      if (pending) {
+        clearTimeout(pending.timer);
+        this.transcribePromises.delete(msg.id);
+        pending.reject(new Error(msg.message));
       }
       return;
     }

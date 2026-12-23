@@ -60,6 +60,7 @@ function writeSettings(dataDir: string, modelDir: string): void {
       preload: false,
       unloadAfterMinutes: 30,
       precision: "float16",
+      bridgeEnabled: false,
     })
   );
 }
