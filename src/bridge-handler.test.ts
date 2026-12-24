@@ -2,7 +2,7 @@
  * Unit tests for the bridge request handler with a stubbed worker: status
  * mapping, model-field semantics, health, routing and the 1 MiB response cap.
  */
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import {
   createBridgeHandler,
   BRIDGE_RESPONSE_LIMIT,
@@ -11,7 +11,7 @@ import {
   type BridgeWorker,
 } from "./bridge.ts";
 import { TranscribeTimeoutError } from "./dictation-client.ts";
-import type { ModelOption } from "./contract.ts";
+import { MAX_BATCH_PCM_BYTES, type ModelOption } from "./contract.ts";
 
 const BOUNDARY = "----bridgeBoundaryTest1234567890";
 const CONTENT_TYPE = `multipart/form-data; boundary=${BOUNDARY}`;
@@ -112,10 +112,12 @@ function makeDeps(state: Partial<StubState> = {}, models: readonly ModelOption[]
     currentModelPath: () => CURRENT_MODEL,
     listModels: async () => models,
     health: () => ({ engine: "ready", model: "model.gguf" }),
+    sessionActive: () => false,
     ensureWorker: async (modelPath?: string) => {
       full.ensureWorkerCalls.push(modelPath);
       return worker;
     },
+    restoreModelOverride: () => {},
   };
   return Object.assign(deps, { state: full });
 }
@@ -330,5 +332,153 @@ describe("bridge handler: serialization", () => {
     const responses = await Promise.all(requests.map((request) => handler(request)));
     expect(responses.every((response) => response.status === 200)).toBe(true);
     expect(maxActive).toBe(1);
+  });
+});
+
+describe("bridge handler: busy gate", () => {
+  it("answers 503 while a panel streaming session is live, without touching the worker", async () => {
+    const deps = makeDeps();
+    deps.sessionActive = () => true;
+    const handler = createBridgeHandler(deps);
+    const response = await handler(transcribeRequest());
+    expect(response.status).toBe(503);
+    expect(JSON.parse(response.body)).toEqual({ error: "Bridge busy: panel dictation in progress" });
+    expect(deps.state.ensureWorkerCalls).toHaveLength(0);
+    expect(deps.state.transcribeCalls).toHaveLength(0);
+  });
+
+  it("refuses a model hot-swap with a dedicated message while dictation is active", async () => {
+    const deps = makeDeps();
+    deps.sessionActive = () => true;
+    const handler = createBridgeHandler(deps);
+    const body = buildBody([
+      { name: "file", filename: "dictation.wav", data: buildWav(PCM) },
+      { name: "model", data: "whisper-cpp-small" },
+    ]);
+    const response = await handler(transcribeRequest({ body }));
+    expect(response.status).toBe(503);
+    expect(JSON.parse(response.body)).toEqual({ error: "Cannot hot-swap model while dictation is active" });
+    expect(deps.state.ensureWorkerCalls).toHaveLength(0);
+  });
+});
+
+describe("bridge handler: per-request model override", () => {
+  it("restores the model override when the request settles successfully", async () => {
+    const deps = makeDeps();
+    const restoreModelOverride = vi.fn();
+    deps.restoreModelOverride = restoreModelOverride;
+    const handler = createBridgeHandler(deps);
+    const body = buildBody([
+      { name: "file", filename: "dictation.wav", data: buildWav(PCM) },
+      { name: "model", data: "whisper-cpp-small" },
+    ]);
+    const response = await handler(transcribeRequest({ body }));
+    expect(response.status).toBe(200);
+    expect(deps.state.ensureWorkerCalls).toEqual(["/models/downloaded/ggml-small.bin"]);
+    expect(restoreModelOverride).toHaveBeenCalledTimes(1);
+  });
+
+  it("restores the model override even when transcription fails", async () => {
+    const deps = makeDeps({ workerError: new Error("CUDA went boom") });
+    const restoreModelOverride = vi.fn();
+    deps.restoreModelOverride = restoreModelOverride;
+    const handler = createBridgeHandler(deps);
+    const response = await handler(transcribeRequest());
+    expect(response.status).toBe(502);
+    expect(restoreModelOverride).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("bridge handler: PCM cap", () => {
+  function wavRequest(pcm: Buffer): BridgeHttpRequest {
+    return transcribeRequest({
+      body: buildBody([
+        { name: "file", filename: "dictation.wav", data: buildWav(pcm) },
+        { name: "model", data: "" },
+      ]),
+    });
+  }
+
+  it("rejects PCM over the 10 minute limit with 413 before the worker round-trip", async () => {
+    const deps = makeDeps();
+    const handler = createBridgeHandler(deps);
+    const response = await handler(wavRequest(Buffer.alloc(MAX_BATCH_PCM_BYTES + 2)));
+    expect(response.status).toBe(413);
+    expect(JSON.parse(response.body)).toEqual({ error: "Audio exceeds the 10 minute limit" });
+    expect(deps.state.ensureWorkerCalls).toHaveLength(0);
+    expect(deps.state.transcribeCalls).toHaveLength(0);
+  });
+
+  it("accepts PCM of exactly the 10 minute limit", async () => {
+    const deps = makeDeps();
+    const handler = createBridgeHandler(deps);
+    const response = await handler(wavRequest(Buffer.alloc(MAX_BATCH_PCM_BYTES)));
+    expect(response.status).toBe(200);
+    expect(deps.state.transcribeCalls).toHaveLength(1);
+  });
+});
+
+describe("bridge handler: ambiguous model name", () => {
+  it("answers 400 when the name matches several installed models", async () => {
+    const twin: ModelOption = {
+      ...MODELS[0]!,
+      id: "whisper-cpp-small-copy",
+      label: "Whisper Small (GGUF, copy)",
+      path: "/models/downloaded/other/ggml-small.bin",
+    };
+    const deps = makeDeps({}, [MODELS[0]!, twin]);
+    const handler = createBridgeHandler(deps);
+    const body = buildBody([
+      { name: "file", filename: "dictation.wav", data: buildWav(PCM) },
+      { name: "model", data: "ggml-small.bin" },
+    ]);
+    const response = await handler(transcribeRequest({ body }));
+    expect(response.status).toBe(400);
+    expect(JSON.parse(response.body).error).toMatch(/multiple installed models/i);
+    expect(deps.state.ensureWorkerCalls).toHaveLength(0);
+  });
+});
+
+describe("bridge handler: overall deadline", () => {
+  it("answers 504 when the engine never becomes ready within the budget", async () => {
+    const deps = makeDeps();
+    // A cold start that never delivers 'loaded' — the gap the client's own
+    // transcribe timer cannot cover because it arms only after ensureWorker.
+    deps.ensureWorker = () => new Promise<BridgeWorker>(() => {});
+    const handler = createBridgeHandler(deps, { requestTimeoutMs: 30 });
+    await expect(handler(transcribeRequest())).rejects.toMatchObject({
+      status: 504,
+      message: "Transcription timed out",
+    });
+  });
+
+  it("clears its deadline timer once the request settles (no leaks)", async () => {
+    vi.useFakeTimers();
+    try {
+      const handler = createBridgeHandler(makeDeps(), { requestTimeoutMs: 60_000 });
+      const response = await handler(transcribeRequest());
+      expect(response.status).toBe(200);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("clears its deadline timer when the deadline fires (no leaks)", async () => {
+    vi.useFakeTimers();
+    try {
+      const deps = makeDeps();
+      deps.ensureWorker = () => new Promise<BridgeWorker>(() => {});
+      const handler = createBridgeHandler(deps, { requestTimeoutMs: 1_000 });
+      const pending = handler(transcribeRequest());
+      // Attach the rejection expectation before firing the timer, so the
+      // rejection is never briefly unhandled.
+      const expectation = expect(pending).rejects.toMatchObject({ status: 504 });
+      await vi.advanceTimersByTimeAsync(1_000);
+      await expectation;
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

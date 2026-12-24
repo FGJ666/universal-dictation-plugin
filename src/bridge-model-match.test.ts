@@ -50,9 +50,12 @@ describe("matchRequestedModel", () => {
     expect(matchRequestedModel("GIGAAM-V4-E2E-RNNT-MLX", CURRENT, MODELS)).toEqual({ kind: "current" });
   });
 
-  it("matches the current model by a substring of its basename", () => {
-    expect(matchRequestedModel("gigaam", CURRENT, MODELS)).toEqual({ kind: "current" });
-    expect(matchRequestedModel("rnnt", CURRENT, MODELS)).toEqual({ kind: "current" });
+  it("does not match the current model by an arbitrary substring", () => {
+    // The 'med' → 'ggml-medium.bin' class of bug: a fragment of the basename
+    // must never resolve to the current model.
+    expect(matchRequestedModel("gigaam", CURRENT, MODELS)).toBeNull();
+    expect(matchRequestedModel("rnnt", CURRENT, MODELS)).toBeNull();
+    expect(matchRequestedModel("med", "/models/ggml-medium.bin", [])).toBeNull();
   });
 
   it("matches the current model by its full path", () => {
@@ -90,8 +93,26 @@ describe("matchRequestedModel", () => {
   });
 
   it("prefers the current model over a list match", () => {
-    // The current model's basename substring check runs first.
-    expect(matchRequestedModel("gigaam", CURRENT, MODELS)).toEqual({ kind: "current" });
+    // MODELS[2] is the current model's own list entry (matched here by its
+    // org/name key): an exact match on the current model is never a swap.
+    expect(matchRequestedModel("aystream/GigaAM-v4-e2e-rnnt-mlx", CURRENT, MODELS)).toEqual({
+      kind: "current",
+    });
+  });
+
+  it("reports ambiguity when a name matches several installed models", () => {
+    const twin: ModelOption = {
+      ...MODELS[0]!,
+      id: "whisper-cpp-small-copy",
+      label: "Whisper Small (GGUF, copy)",
+      path: "/elsewhere/ggml-small.bin",
+    };
+    // Both entries answer to the basename "ggml-small.bin": picking one
+    // silently could hot-swap to the wrong model.
+    expect(matchRequestedModel("ggml-small.bin", CURRENT, [MODELS[0]!, twin])).toEqual({
+      kind: "ambiguous",
+      paths: [MODELS[0]!.path, twin.path],
+    });
   });
 
   it("returns null when there is no current model and nothing matches", () => {
