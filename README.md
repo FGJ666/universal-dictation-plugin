@@ -94,6 +94,8 @@ LearnHarness 0.9.3's built-in dictation gained an engine selector with **Custom 
 
 The bridge is on by default (`bridgeEnabled: true`). The plugin settings rows are **Native dictation bridge (Custom transcription server)** and **Native dictation bridge port**.
 
+The plugin ships a locked Python environment (`uv.lock`) with its assets, so the worker starts in seconds even on first run, and the gigaam-mlx/whisper dependencies are pinned and reproducible.
+
 ### Changing the port or disabling the bridge
 
 - **Change the port:** set **Native dictation bridge port** in the plugin settings, then update the server URL in LearnHarness Settings → Dictation → Custom transcription server to `http://127.0.0.1:<new-port>/v1`.
@@ -104,7 +106,8 @@ The bridge is on by default (`bridgeEnabled: true`). The plugin settings rows ar
 The model field in the Custom transcription server settings picks which model the bridge uses per request:
 
 - **Empty, or matching the currently selected plugin model** → the bridge uses the model configured in the plugin.
-- **The name of any model the plugin knows** — models scanned from `~/.lmstudio/models` plus models already downloaded by the plugin — matched case-insensitively → the bridge hot-swaps the engine to that model for the request, without changing your plugin setting. The first request after a swap takes 3–6 s extra while the model loads.
+- **The name of any model the plugin knows** — models scanned from `~/.lmstudio/models` plus models already downloaded by the plugin — matched case-insensitively by the exact model name, never as a substring → the bridge hot-swaps the engine to that model for the request, without changing your plugin setting. The first request after a swap takes 3–6 s extra while the model loads.
+- **A name matching several known models** → the bridge replies with HTTP 400 (ambiguous) instead of guessing; give the model's full path.
 - **An unknown name** → the bridge replies with HTTP 400 and a clear message.
 
 You can check the engine state any time with `GET http://127.0.0.1:8770/health`, which returns the engine and model.
@@ -120,7 +123,13 @@ LM Studio has no `/audio/transcriptions` endpoint and cannot load non-chat archi
 ### Troubleshooting
 
 - **`EADDRINUSE`** — another process already uses the port. Change **Native dictation bridge port** in the plugin settings (and the server URL in LearnHarness).
-- **"Custom transcription failed (400/502)"** — 400 usually means an unknown model name or malformed audio; 502 means the engine failed. Check `GET /health` for the engine state and verify the model name as described above.
+- **"Custom transcription failed (NNN)"** — the status code says what went wrong:
+  - **400** — unknown or ambiguous model name (see [The model field](#the-model-field)), or malformed audio.
+  - **403** — foreign Host header; the bridge only serves requests addressed to `127.0.0.1`/`localhost`.
+  - **413** — audio over the 10-minute limit; record a shorter clip.
+  - **502** — the engine failed; check `GET /health` for the engine state.
+  - **503** — a panel dictation session is active: the bridge and the streaming panel share one model process. Finish or cancel it, then retry.
+  - **504** — transcription exceeded the 280 s budget; the engine may still finish, just retry.
 
 ## Using it
 

@@ -94,6 +94,8 @@ El dictado nativo de LearnHarness 0.9.3 incluye un selector de motor con **Custo
 
 El bridge viene activado por defecto (`bridgeEnabled: true`). Los ajustes del plugin son **Native dictation bridge (Custom transcription server)** y **Native dictation bridge port**.
 
+El plugin incluye un entorno Python bloqueado (`uv.lock`) junto con sus recursos, por lo que el worker se inicia en segundos incluso en la primera ejecución, y las dependencias de gigaam-mlx/whisper quedan fijadas de forma reproducible.
+
 ### Cambiar el puerto o desactivar el bridge
 
 - **Cambiar el puerto:** ajusta **Native dictation bridge port** en los ajustes del plugin y luego actualiza la URL del servidor en LearnHarness Settings → Dictation → Custom transcription server a `http://127.0.0.1:<puerto-nuevo>/v1`.
@@ -104,7 +106,8 @@ El bridge viene activado por defecto (`bridgeEnabled: true`). Los ajustes del pl
 El campo model de los ajustes de Custom transcription server elige qué modelo usa el bridge en cada petición:
 
 - **Vacío, o coincide con el modelo seleccionado actualmente en el plugin** → el bridge usa el modelo configurado en el plugin.
-- **El nombre de cualquier modelo que el plugin conoce** — los modelos detectados en `~/.lmstudio/models` más los ya descargados por el plugin — coincidente sin distinguir mayúsculas → el bridge cambia en caliente el motor a ese modelo para la petición, sin tocar el ajuste del plugin. La primera petición tras el cambio tarda 3–6 s extra al cargar el modelo.
+- **El nombre de cualquier modelo que el plugin conoce** — los modelos detectados en `~/.lmstudio/models` más los ya descargados por el plugin — coincidente por nombre de modelo exacto, sin distinguir mayúsculas y nunca como substring → el bridge cambia en caliente el motor a ese modelo para la petición, sin tocar el ajuste del plugin. La primera petición tras el cambio tarda 3–6 s extra al cargar el modelo.
+- **Un nombre que coincide con varios modelos conocidos** → el bridge responde HTTP 400 (ambiguo) en lugar de adivinar; indica la ruta completa del modelo.
 - **Un nombre desconocido** → el bridge responde HTTP 400 con un mensaje claro.
 
 Puedes consultar el estado del motor en cualquier momento con `GET http://127.0.0.1:8770/health`, que devuelve el motor y el modelo.
@@ -120,7 +123,13 @@ LM Studio no tiene el endpoint `/audio/transcriptions` y no puede cargar arquite
 ### Solución de problemas
 
 - **`EADDRINUSE`**: otro proceso ya usa el puerto. Cambia **Native dictation bridge port** en los ajustes del plugin (y la URL del servidor en LearnHarness).
-- **«Custom transcription failed (400/502)»**: 400 suele indicar un nombre de modelo desconocido o audio defectuoso; 502 indica un fallo del motor. Revisa `GET /health` para ver el estado del motor y comprueba el nombre del modelo como se describe arriba.
+- **«Custom transcription failed (NNN)»**: el código de estado indica qué pasó:
+  - **400**: nombre de modelo desconocido o ambiguo (ver [el campo model](#el-campo-model)), o audio defectuoso.
+  - **403**: cabecera Host ajena; el bridge solo sirve peticiones dirigidas a `127.0.0.1`/`localhost`.
+  - **413**: audio que supera el límite de 10 minutos; graba un fragmento más corto.
+  - **502**: el motor falló; revisa `GET /health` para ver el estado del motor.
+  - **503**: hay una sesión de dictado activa en el panel: el bridge y el panel de streaming comparten un proceso de modelo. Termina o cancela la sesión y reintenta.
+  - **504**: la transcripción superó el presupuesto de 280 s; el motor puede terminar igualmente, simplemente reintenta.
 
 ## Cómo usarlo
 

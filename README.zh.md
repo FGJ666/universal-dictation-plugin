@@ -94,6 +94,8 @@ LearnHarness 0.9.3 的原生听写新增了引擎选择器，其中包含 **Cust
 
 桥接默认开启（`bridgeEnabled: true`）。插件设置中有 **Native dictation bridge (Custom transcription server)** 和 **Native dictation bridge port** 两项。
 
+插件随资产一起提供锁定的 Python 环境（`uv.lock`），因此即使首次运行，worker 也能在几秒内启动，且 gigaam-mlx/whisper 依赖已固定、可复现。
+
 ### 更改端口或关闭桥接
 
 - **更改端口：** 在插件设置中修改 **Native dictation bridge port**，然后把 LearnHarness Settings → Dictation → Custom transcription server 里的服务器 URL 改为 `http://127.0.0.1:<新端口>/v1`。
@@ -104,7 +106,8 @@ LearnHarness 0.9.3 的原生听写新增了引擎选择器，其中包含 **Cust
 Custom transcription server 设置中的 model 字段决定每个请求使用哪个模型：
 
 - **留空，或与当前插件所选模型一致** → 桥接使用插件中配置的模型。
-- **插件已知的任意模型名称**——从 `~/.lmstudio/models` 扫描到的模型，加上插件已下载的模型——不区分大小写匹配 → 桥接会热切换到该模型来处理请求，且不会更改插件设置。切换后的第一个请求会多花 3–6 秒加载模型。
+- **插件已知的任意模型名称**——从 `~/.lmstudio/models` 扫描到的模型，加上插件已下载的模型——按确切模型名不区分大小写匹配（而非子串）→ 桥接会热切换到该模型来处理请求，且不会更改插件设置。切换后的第一个请求会多花 3–6 秒加载模型。
+- **同时匹配多个已知模型的名称** → 桥接返回 HTTP 400（名称有歧义），而不是猜测；请给出该模型的完整路径。
 - **未知名称** → 桥接返回 HTTP 400 及明确的错误信息。
 
 随时可以通过 `GET http://127.0.0.1:8770/health` 查看引擎状态，它会返回当前引擎和模型。
@@ -120,7 +123,13 @@ LM Studio 没有 `/audio/transcriptions` 端点，也无法加载 `gigaam_mlx` �
 ### 故障排除
 
 - **`EADDRINUSE`** —— 端口已被其他进程占用。在插件设置中更改 **Native dictation bridge port**（并同步更新 LearnHarness 中的服务器 URL）。
-- **"Custom transcription failed (400/502)"** —— 400 通常表示模型名称未知或音频有误；502 表示引擎故障。查看 `GET /health` 的引擎状态，并按上文核对模型名称。
+- **"Custom transcription failed (NNN)"** —— 状态码说明具体原因：
+  - **400** —— 模型名称未知或有歧义（见[model 字段](#model-字段)），或音频有误。
+  - **403** —— 外部 Host 头；桥接只服务指向 `127.0.0.1`/`localhost` 的请求。
+  - **413** —— 音频超过 10 分钟上限；请录更短的片段。
+  - **502** —— 引擎故障；查看 `GET /health` 的引擎状态。
+  - **503** —— 听写面板会话正在进行中：桥接与流式面板共用一个模型进程。请结束或取消该会话，然后重试。
+  - **504** —— 转写超出 280 秒预算；引擎可能仍会完成，直接重试即可。
 
 ## 使用
 
