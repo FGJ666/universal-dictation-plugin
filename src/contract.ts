@@ -10,6 +10,11 @@ export const SESSION_IDLE_MS = 15_000;
 export const MAX_LAG_MS = 45_000;
 /** One bridge call may carry at most this much audio (base64 of 16-bit PCM). */
 export const MAX_PUSH_BASE64 = 1_400_000;
+/** Raw 16-bit PCM bytes of one batch transcription: 10 minutes at 16 kHz mono
+ * (16000 samples/s x 2 bytes x 600 s). Mirrors MAX_BATCH_PCM_BYTES in
+ * python/dictation_server.py; the native-mic bridge enforces the same ceiling
+ * before the base64/worker round-trip. */
+export const MAX_BATCH_PCM_BYTES = 19_200_000;
 
 /* ----------------------------------------------------------------------------
  * Model backends supported by the universal dictation plugin

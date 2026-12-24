@@ -144,6 +144,14 @@ export function resolveServerScript(directory: string): string {
   return fs.existsSync(legacy) ? legacy : modern;
 }
 
+/** Prefer the Homebrew uv when it is installed; otherwise fall back to a plain
+ * PATH lookup so the worker still launches on machines without /opt/homebrew.
+ * A caller-provided DictationClientOptions.uvExecutable still wins. */
+export function resolveUvExecutable(): string {
+  const homebrewUv = "/opt/homebrew/bin/uv";
+  return fs.existsSync(homebrewUv) ? homebrewUv : "uv";
+}
+
 export function activate(ctx: PluginBackendContext): () => void {
   const settingsFile = path.join(ctx.dataDirectory, "settings.json");
   let settings: Settings;
@@ -235,6 +243,8 @@ export function activate(ctx: PluginBackendContext): () => void {
   let engineLoadMs: number | undefined;
   /** Runtime-only model override used by the native-mic bridge; never persisted. */
   let runtimeModelPath: string | undefined;
+  /** Restores the override installed by an in-flight bridge request (per-request semantics). */
+  let pendingOverrideRestore: (() => void) | undefined;
   /** The model path the engine should use: the runtime override when set, else the persisted setting. */
   const effectiveModelPath = (): string => runtimeModelPath ?? settings.modelPath;
   /** Resolves when an in-flight startEngine() completes (success or failure). */
@@ -312,7 +322,7 @@ export function activate(ctx: PluginBackendContext): () => void {
       modelPath,
       futureContextMs: settings.futureContextMs,
       precision: settings.precision,
-      uvExecutable: "/opt/homebrew/bin/uv",
+      uvExecutable: resolveUvExecutable(),
       // All worker dependencies are pinned in python/uv.lock — the backend no
       // longer tweaks the uv package list per model. Point uv's project
       // environment at plugin data so read-only installs keep working.
@@ -420,13 +430,28 @@ export function activate(ctx: PluginBackendContext): () => void {
       engine: engineState,
       model: effectiveModelPath() ? path.basename(effectiveModelPath()) : null,
     }),
+    // The bridge must not transcribe while a panel streaming session is live:
+    // the worker's single stdio loop would stall the session.
+    sessionActive: () => sessions.active,
     ensureWorker: async (modelPath?: string) => {
       if (modelPath !== undefined && path.resolve(modelPath) !== path.resolve(effectiveModelPath())) {
         // Hot-swap: replace the running engine with the requested model for
         // this request only. settings.modelPath (the persisted choice) is
-        // left untouched — the override is runtime-only.
+        // left untouched — the override is runtime-only and is undone by
+        // restoreModelOverride when the bridge settles the request.
+        const previous = runtimeModelPath;
         runtimeModelPath = modelPath;
-        await restartEngine();
+        const restore = () => {
+          runtimeModelPath = previous;
+          pendingOverrideRestore = undefined;
+        };
+        pendingOverrideRestore = restore;
+        try {
+          await restartEngine();
+        } catch (error) {
+          restore();
+          throw error;
+        }
       }
       if (engineState === "loading" && engineLoadWait && dictationClient) {
         // A start is already in flight (preload/warm): wait for its reply.
@@ -443,6 +468,12 @@ export function activate(ctx: PluginBackendContext): () => void {
       return {
         transcribe: (pcmBase64: string, language: string) => client.transcribe(pcmBase64, language),
       };
+    },
+    // Per-request override semantics: undo the runtime model swap once the
+    // bridge request settles, so a hot-swap never leaks into later requests
+    // or panel state.
+    restoreModelOverride: () => {
+      pendingOverrideRestore?.();
     },
   };
 
@@ -475,7 +506,9 @@ export function activate(ctx: PluginBackendContext): () => void {
   }
 
   function status(): Status {
-    const modelExists = isValidModel(settings.modelPath);
+    // Effective path (runtime bridge override included) so the panel agrees
+    // with what the bridge is actually using while an override request runs.
+    const modelExists = isValidModel(effectiveModelPath());
     return {
       settings: { ...settings },
       platform: { key: platformKey, supported: process.platform === "darwin" || process.platform === "linux" },
@@ -519,7 +552,9 @@ export function activate(ctx: PluginBackendContext): () => void {
     }),
     ctx.handle("list-models", async () => {
       assertActive();
-      return { models: await listAvailableModels(settings.modelPath, ctx.dataDirectory) };
+      // Effective path (runtime bridge override included): the ✓ marks must
+      // agree with the bridge while an override request is in flight.
+      return { models: await listAvailableModels(effectiveModelPath(), ctx.dataDirectory) };
     }),
     ctx.handle("set-settings", async (input: unknown) => {
       assertActive();

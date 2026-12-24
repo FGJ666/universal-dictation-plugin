@@ -19,8 +19,8 @@ import http from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Socket } from "node:net";
 import path from "node:path";
-import type { ModelOption } from "./contract.ts";
-import { TranscribeTimeoutError } from "./dictation-client.ts";
+import { MAX_BATCH_PCM_BYTES, type ModelOption } from "./contract.ts";
+import { TranscribeTimeoutError, TRANSCRIBE_TIMEOUT_MS } from "./dictation-client.ts";
 
 /** The host sends at most ~19.2 MB (10 min of 16 kHz 16-bit mono); cap higher. */
 export const BRIDGE_BODY_LIMIT = 32 * 1024 * 1024;
@@ -216,7 +216,10 @@ export function validateWav(buf: Buffer): Buffer {
 
 export type BridgeModelMatch =
   | { kind: "current" }
-  | { kind: "swap"; path: string };
+  | { kind: "swap"; path: string }
+  // The name resolves to several installed models: the handler answers 400
+  // rather than silently hot-swapping to one of them.
+  | { kind: "ambiguous"; paths: string[] };
 
 /** "~/.lmstudio/models/<org>/<name>" style paths also answer to "<org>/<name>". */
 function localModelKey(modelPath: string): string | null {
@@ -231,11 +234,14 @@ function localModelKey(modelPath: string): string | null {
 /**
  * Resolve the bridge request's `model` field against the same list the model
  * selector uses (scanned ~/.lmstudio/models entries + downloaded plugin
- * models). An empty model, or one matching the currently configured model
- * case-insensitively (a substring of its basename), means "use the current
- * model". An installed model that matches by id, label, path, basename or
- * org/name hot-swaps to its path. Anything else — including remote entries
- * that were never downloaded — is null (HTTP 400).
+ * models). An empty model, or one matching the currently configured model by
+ * exact case-insensitive equality with its basename or full path, means "use
+ * the current model" — never an arbitrary substring ("med" must not resolve to
+ * a current "ggml-medium.bin"). An installed model that matches by id, label,
+ * path, basename or org/name hot-swaps to its path; a name resolving to
+ * several installed models is ambiguous rather than a silent first-wins pick.
+ * Anything else — including remote entries that were never downloaded — is
+ * null (HTTP 400).
  */
 export function matchRequestedModel(
   requested: string,
@@ -248,12 +254,13 @@ export function matchRequestedModel(
   const current = currentModelPath.trim();
   if (current) {
     const currentBase = path.basename(current).toLowerCase();
-    if (currentBase && (needle === currentBase || currentBase.includes(needle))) {
-      return { kind: "current" };
-    }
+    // Exact equality only — a fragment of the basename must never resolve to
+    // the current model.
+    if (currentBase && needle === currentBase) return { kind: "current" };
     if (needle === current.toLowerCase()) return { kind: "current" };
   }
 
+  const matches: string[] = [];
   for (const model of models) {
     // Only models already on disk can be hot-swapped; a remote entry that was
     // never downloaded is "not found" (the user picks it in settings, which
@@ -263,10 +270,17 @@ export function matchRequestedModel(
     const candidates = [model.id, label, model.path, path.basename(model.path)];
     const localKey = localModelKey(model.path);
     if (localKey) candidates.push(localKey);
-    if (candidates.some((candidate) => candidate.length > 0 && candidate.toLowerCase() === needle)) {
-      return { kind: "swap", path: model.path };
+    if (!candidates.some((candidate) => candidate.length > 0 && candidate.toLowerCase() === needle)) continue;
+    if (current && model.path.toLowerCase() === current.toLowerCase()) {
+      // The matched entry is the current model itself (e.g. by its list id):
+      // that is "use the current model", not a swap onto itself.
+      return { kind: "current" };
     }
+    if (!matches.includes(model.path)) matches.push(model.path);
   }
+  if (matches.length > 1) return { kind: "ambiguous", paths: matches };
+  const first = matches[0];
+  if (first !== undefined) return { kind: "swap", path: first };
   return null;
 }
 
@@ -304,7 +318,13 @@ export interface BridgeHttpRequest {
   path: string;
   /** Content-Type header value, "" when absent. */
   contentType: string;
-  body: Buffer;
+  /**
+   * Request body, or a thunk that reads it. The server passes a thunk so the
+   * body is only buffered inside the serialized queue — concurrent uploads
+   * cannot pile up unbounded memory outside the queue. Unit tests pass a
+   * ready buffer.
+   */
+  body: Buffer | (() => Promise<Buffer>);
 }
 
 export interface BridgeHttpResponse {
@@ -331,11 +351,23 @@ export interface BridgeDeps {
   listModels(): Promise<readonly ModelOption[]>;
   health(): BridgeHealth;
   /**
+   * True while a panel streaming session is live. The Python worker's single
+   * stdio loop cannot serve a batch transcription and a live session at once,
+   * so the bridge refuses (503) instead of stalling the session.
+   */
+  sessionActive(): boolean;
+  /**
    * Return a running worker, starting the engine if needed. When modelPath is
    * given and differs from the current one, the engine is hot-swapped to it
    * first (runtime only — the caller must not persist it).
    */
   ensureWorker(modelPath?: string): Promise<BridgeWorker>;
+  /**
+   * Undo the runtime model override installed by the most recent ensureWorker
+   * call. The bridge invokes this when a request settles so a hot-swap never
+   * becomes sticky (per-request semantics).
+   */
+  restoreModelOverride(): void;
 }
 
 function json(status: number, value: unknown): BridgeHttpResponse {
@@ -350,6 +382,10 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+function isHighSurrogate(code: number): boolean {
+  return code >= 0xd800 && code <= 0xdbff;
+}
+
 /** The host requires {"text":"..."} with a body of at most 1 MiB. */
 function successResponse(text: string): BridgeHttpResponse {
   let body = JSON.stringify({ text });
@@ -362,6 +398,13 @@ function successResponse(text: string): BridgeHttpResponse {
       if (Buffer.byteLength(JSON.stringify({ text: text.slice(0, mid) })) <= BRIDGE_RESPONSE_LIMIT) low = mid;
       else high = mid - 1;
     }
+    // Round the cut back to a code-point boundary: never end the transcript
+    // with a lone high surrogate (JSON re-emits it as a \udXXX escape).
+    while (low > 0 && isHighSurrogate(text.charCodeAt(low - 1))) low -= 1;
+    console.warn(
+      `[Universal Dictation] Transcription of ${text.length} characters exceeded the ` +
+        `${BRIDGE_RESPONSE_LIMIT}-byte host limit; trimmed to ${low}.`,
+    );
     body = JSON.stringify({ text: text.slice(0, low) });
   }
   return { status: 200, contentType: "application/json", body };
@@ -380,9 +423,18 @@ function isTranscribeRoute(routePath: string): boolean {
 }
 
 async function transcribeRequest(deps: BridgeDeps, request: BridgeHttpRequest): Promise<BridgeHttpResponse> {
+  let body: Buffer;
+  try {
+    body = typeof request.body === "function" ? await request.body() : request.body;
+  } catch (error) {
+    // Body-cap overflow keeps its own status; anything else is a broken upload.
+    if (error instanceof BridgeHttpError) throw error;
+    return errorResponse(400, errorMessage(error));
+  }
+
   let parts: MultipartPart[];
   try {
-    parts = parseMultipart(request.body, request.contentType);
+    parts = parseMultipart(body, request.contentType);
   } catch (error) {
     return errorResponse(400, errorMessage(error));
   }
@@ -400,6 +452,11 @@ async function transcribeRequest(deps: BridgeDeps, request: BridgeHttpRequest): 
   } catch (error) {
     return errorResponse(400, errorMessage(error));
   }
+  if (pcm.length > MAX_BATCH_PCM_BYTES) {
+    // The same 10-minute ceiling the Python worker enforces — applied here so
+    // an oversized upload never reaches the base64/worker round-trip.
+    return errorResponse(413, "Audio exceeds the 10 minute limit");
+  }
 
   let match: BridgeModelMatch | null;
   try {
@@ -409,6 +466,23 @@ async function transcribeRequest(deps: BridgeDeps, request: BridgeHttpRequest): 
   }
   if (!match) {
     return errorResponse(400, `model '${model}' not found; pick it in Universal Dictation settings`);
+  }
+  if (match.kind === "ambiguous") {
+    return errorResponse(
+      400,
+      `model '${model}' matches multiple installed models (${match.paths.join(", ")}); use its full path`,
+    );
+  }
+  if (deps.sessionActive()) {
+    // The worker's stdio loop is single-threaded: a batch transcription cannot
+    // run beside a live panel session without stalling it. Refuse before
+    // touching the worker (mirrors the set-settings guard in backend.ts).
+    return errorResponse(
+      503,
+      match.kind === "swap"
+        ? "Cannot hot-swap model while dictation is active"
+        : "Bridge busy: panel dictation in progress",
+    );
   }
 
   let text: string;
@@ -420,8 +494,22 @@ async function transcribeRequest(deps: BridgeDeps, request: BridgeHttpRequest): 
       return errorResponse(504, "Transcription timed out");
     }
     return errorResponse(502, errorMessage(error));
+  } finally {
+    // Per-request override semantics: the runtime model swap (if any) must not
+    // outlive the request that asked for it.
+    deps.restoreModelOverride();
   }
   return successResponse(text);
+}
+
+export interface BridgeHandlerOptions {
+  /**
+   * Overall per-request budget, armed at handler entry: it covers the queue
+   * wait, the cold start (ensureWorker) and the batch transcription itself.
+   * Defaults to the client's 280 s ({@link TRANSCRIBE_TIMEOUT_MS}) so the host
+   * — which aborts at 300 s — always gets a clean 504 first.
+   */
+  requestTimeoutMs?: number;
 }
 
 /**
@@ -429,8 +517,12 @@ async function transcribeRequest(deps: BridgeDeps, request: BridgeHttpRequest): 
  * through a promise queue so engine swaps cannot race; health is answered
  * immediately.
  */
-export function createBridgeHandler(deps: BridgeDeps): (request: BridgeHttpRequest) => Promise<BridgeHttpResponse> {
+export function createBridgeHandler(
+  deps: BridgeDeps,
+  options: BridgeHandlerOptions = {},
+): (request: BridgeHttpRequest) => Promise<BridgeHttpResponse> {
   const queue = new PromiseQueue();
+  const requestTimeoutMs = options.requestTimeoutMs ?? TRANSCRIBE_TIMEOUT_MS;
   return async (request: BridgeHttpRequest): Promise<BridgeHttpResponse> => {
     const routePath = normalizePath(request.path);
     if (request.method === "GET" && (routePath === "/health" || routePath === "/v1/health")) {
@@ -444,7 +536,19 @@ export function createBridgeHandler(deps: BridgeDeps): (request: BridgeHttpReque
       if (request.method !== "POST") {
         return errorResponse(405, "Method not allowed; use POST.");
       }
-      return queue.run(() => transcribeRequest(deps, request));
+      // One overall deadline per request, armed at handler entry and cleared
+      // on every settle path — a hung cold start must not leave the host
+      // waiting for its own 300 s abort.
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const deadline = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new BridgeHttpError(504, "Transcription timed out")), requestTimeoutMs);
+        timer.unref?.();
+      });
+      try {
+        return await Promise.race([queue.run(() => transcribeRequest(deps, request)), deadline]);
+      } finally {
+        clearTimeout(timer);
+      }
     }
     return errorResponse(404, "Not found");
   };
@@ -484,7 +588,12 @@ function sendJson(res: ServerResponse, status: number, body: string): void {
   }
 }
 
-async function readBody(req: IncomingMessage, limit: number): Promise<Buffer> {
+/**
+ * Read the request body up to `limit` bytes. Throws {@link BridgeHttpError}
+ * (413) on overflow — the server then responds and tears the request down so
+ * the upload stops. Exported for unit testing.
+ */
+export async function readBody(req: IncomingMessage, limit: number): Promise<Buffer> {
   const limitMb = Math.round(limit / (1024 * 1024));
   const declared = Number(req.headers["content-length"]);
   if (Number.isFinite(declared) && declared > limit) {
@@ -510,6 +619,11 @@ async function readBody(req: IncomingMessage, limit: number): Promise<Buffer> {
     req.on("error", (err) => {
       if (!overflowed) reject(err);
     });
+    // A client that vanishes mid-upload must not leave this promise — and the
+    // serialized queue that now awaits it — hanging forever.
+    req.on("close", () => {
+      if (!overflowed) reject(new Error("Request closed before the body was fully received."));
+    });
   });
 }
 
@@ -526,15 +640,28 @@ export function startBridgeServer(deps: BridgeDeps, options: BridgeServerOptions
   const server = http.createServer((req, res) => {
     void (async () => {
       try {
+        // DNS-rebinding guard: only serve requests whose Host header names the
+        // loopback bind address itself (127.0.0.1:<port> or localhost:<port>).
+        // A remote page that resolves its own domain to 127.0.0.1 would
+        // otherwise reach this always-on local service.
+        const address = server.address();
+        const boundPort = address && typeof address === "object" ? address.port : options.port;
+        const hostHeader = (req.headers.host ?? "").toLowerCase();
+        if (hostHeader !== `127.0.0.1:${boundPort}` && hostHeader !== `localhost:${boundPort}`) {
+          sendJson(res, 403, JSON.stringify({ error: "Forbidden Host header" }));
+          return;
+        }
         const url = new URL(req.url ?? "/", `http://${req.headers.host ?? BRIDGE_HOST}`);
         const routePath = normalizePath(url.pathname);
         if (req.method === "POST" && isTranscribeRoute(routePath)) {
-          const body = await readBody(req, bodyLimit);
+          // The body thunk is only invoked inside the handler's serialized
+          // queue: at most one request body is buffered at a time, so a burst
+          // of large uploads cannot pile up unbounded memory.
           const response = await handler({
             method: req.method,
             path: routePath,
             contentType: String(req.headers["content-type"] ?? ""),
-            body,
+            body: () => readBody(req, bodyLimit),
           });
           sendJson(res, response.status, response.body);
           return;
@@ -550,6 +677,10 @@ export function startBridgeServer(deps: BridgeDeps, options: BridgeServerOptions
       } catch (error) {
         if (error instanceof BridgeHttpError) {
           sendJson(res, error.status, JSON.stringify({ error: error.message }));
+          // 413 overflow: the client may still be streaming a body we will
+          // never read. Tear the request down once the response has flushed
+          // so the upload stops instead of filling the socket.
+          if (error.status === 413) res.once("finish", () => req.destroy());
           return;
         }
         // Never let a handler failure crash the process.

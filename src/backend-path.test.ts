@@ -2,10 +2,23 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
+import { resolveUvExecutable } from "./backend.ts";
+
+// One shared existsSync mock: backend.ts reaches node:fs through the default
+// import, these tests through the namespace import — both must see the same fn.
+const mockFs = vi.hoisted(() => ({
+  existsSync: vi.fn(),
+}));
 
 // Mock fs and path modules
 vi.mock("node:fs", () => ({
-  existsSync: vi.fn(),
+  default: {
+    existsSync: mockFs.existsSync,
+    mkdirSync: vi.fn(),
+    readFileSync: vi.fn(),
+    writeFileSync: vi.fn(),
+  },
+  existsSync: mockFs.existsSync,
   mkdirSync: vi.fn(),
   readFileSync: vi.fn(),
   writeFileSync: vi.fn(),
@@ -44,5 +57,17 @@ describe("Model path consistency", () => {
     const dataDirPath = path.join(mockDataDir, "models", "ggml-tiny.bin");
     
     expect(cachePath).not.toBe(dataDirPath);
+  });
+});
+
+describe("uv executable resolution", () => {
+  it("prefers /opt/homebrew/bin/uv when it exists", () => {
+    mockFs.existsSync.mockReturnValue(true);
+    expect(resolveUvExecutable()).toBe("/opt/homebrew/bin/uv");
+  });
+
+  it("falls back to plain 'uv' (PATH lookup) when the Homebrew binary is absent", () => {
+    mockFs.existsSync.mockReturnValue(false);
+    expect(resolveUvExecutable()).toBe("uv");
   });
 });
